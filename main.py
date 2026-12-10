@@ -24,7 +24,6 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     ErrorEvent,
     ChatMemberUpdated,
-    MessageEntity,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -37,8 +36,8 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-ADMIN_LOGIN = os.getenv("ADMIN_LOGIN", "adminrpl")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "rpl1488")
+ADMIN_LOGIN = os.getenv("ADMIN_LOGIN", "")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
 REMIND_BEFORE_1 = 45
 REMIND_BEFORE_2 = 15
@@ -48,8 +47,9 @@ PUCK_BOT_USERNAME = "@rplpuck_bot"
 
 SCHEDULER_INTERVAL = 20
 WARNING_AUTODELETE_SECONDS = 10
-ADMIN_RIGHTS_CHECK_INTERVAL = 300
+ADMIN_RIGHTS_CHECK_INTERVAL = 21600
 STEAM_REMINDER_INTERVAL = 10800
+WHITELIST_REFRESH_INTERVAL = 600
 
 # ---------- GitHub Gist (whitelist transport) ----------
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
@@ -59,6 +59,24 @@ GIST_FILENAME = "whitelist.json"
 MSK = ZoneInfo("Europe/Moscow")
 
 NICKNAME_PATTERN = re.compile(r"^.+\s+#\d+$")
+
+
+_tasks: set = set()
+
+
+def spawn(coro):
+    """Фоновая задача, ссылка на которую не теряется."""
+    task = asyncio.create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
+
+
+def in_chat(member) -> bool:
+    # замученный (restricted) игрок всё ещё состоит в чате
+    if member.status == "restricted":
+        return member.is_member
+    return member.status in ("member", "administrator", "creator")
 
 
 def is_valid_steam_id(raw_input: str) -> bool:
@@ -282,10 +300,6 @@ async def rebuild_whitelist_file():
         logging.debug("GITHUB_TOKEN или GIST_ID не задан — обновление whitelist пропущено.")
         return
 
-    if _whitelist_lock.locked():
-        logging.info("⏭ Whitelist уже обновляется — пропускаю повторный запуск.")
-        return
-
     async with _whitelist_lock:
         try:
             steam_ids = await _get_whitelist_ids()
@@ -366,7 +380,7 @@ async def is_player_captain(bot: Bot, tg_id: int, league: str) -> bool:
         return False
     try:
         member = await bot.get_chat_member(cap_row["chat_id"], tg_id)
-        return member.status in ("member", "administrator", "creator")
+        return in_chat(member)
     except Exception:
         return False
 
@@ -446,7 +460,7 @@ async def delete_server(server_id: int):
 
 
 async def add_match(team_home_chat_id, team_home_name, team_away_chat_id, team_away_name,
-                     match_time, server_name, server_ip, server_port, server_password):
+                    match_time, server_name, server_ip, server_port, server_password):
     if match_time.tzinfo is None:
         match_time = match_time.replace(tzinfo=MSK)
     match_time = match_time.astimezone(timezone.utc)
@@ -547,7 +561,7 @@ async def get_player_by_steam_id(steam_id: str):
 async def set_player_steam(tg_id: int, steam_id: str):
     async with _pool.acquire() as conn:
         await conn.execute("UPDATE players SET steam_id = $1 WHERE tg_id = $2", steam_id, tg_id)
-    asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
 
 
 async def set_player_nickname(tg_id: int, nickname: str):
@@ -556,15 +570,12 @@ async def set_player_nickname(tg_id: int, nickname: str):
 
 
 async def set_player_team(tg_id: int, chat_id: int | None):
-    changed = False
     async with _pool.acquire() as conn:
         old_player = await conn.fetchrow("SELECT team_chat_id FROM players WHERE tg_id = $1", tg_id)
         old_chat_id = old_player["team_chat_id"] if old_player else None
 
         if old_chat_id == chat_id:
             return
-
-        changed = True
 
         if old_chat_id:
             await conn.execute(
@@ -585,8 +596,7 @@ async def set_player_team(tg_id: int, chat_id: int | None):
 
         await conn.execute("UPDATE players SET team_chat_id = $1 WHERE tg_id = $2", chat_id, tg_id)
 
-    if changed:
-        asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
 
 
 async def add_player_chat(tg_id: int, chat_id: int):
@@ -658,13 +668,13 @@ async def ban_player_db(tg_id: int, league: str, reason: str, until: datetime | 
             "INSERT INTO bans (tg_id, league, reason, until) VALUES ($1, $2, $3, $4)",
             tg_id, league, reason, until,
         )
-    asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
 
 
 async def unban_player_db(ban_id: int):
     async with _pool.acquire() as conn:
         await conn.execute("DELETE FROM bans WHERE id = $1", ban_id)
-    asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
 
 
 async def get_active_ban(tg_id: int, league: str | None = None):
@@ -672,8 +682,8 @@ async def get_active_ban(tg_id: int, league: str | None = None):
         if league:
             return await conn.fetchrow(
                 """
-                SELECT * FROM bans 
-                WHERE tg_id = $1 AND (league = $2 OR league = 'ALL') AND (until IS NULL OR until > NOW()) 
+                SELECT * FROM bans
+                WHERE tg_id = $1 AND (league = $2 OR league = 'ALL') AND (until IS NULL OR until > NOW())
                 ORDER BY id DESC LIMIT 1
                 """,
                 tg_id, league,
@@ -745,7 +755,7 @@ async def create_recruitment(channel_username: str, season: str):
 
 async def close_recruitment():
     async with _pool.acquire() as conn:
-        await conn.execute("UPDATE captain_recruitments SET is_open = FALSE")
+        await conn.execute("UPDATE captain_recruitments SET is_open = FALSE WHERE is_open = TRUE")
 
 
 async def get_active_recruitment():
@@ -807,21 +817,21 @@ async def delete_captain_application_by_id(app_id: int):
 
 
 # =========================================================
-#                    ТЕКСТЫ СООБЩЕНИЙ (НОВОГОДНИЕ)
+#                    ТЕКСТЫ СООБЩЕНИЙ
 # =========================================================
 
 def reminder_45_text(team_home: str, team_away: str) -> str:
     return (
-        "⛄ <b>Внимание, до матча осталось 45 минут!</b>\n"
-        "Не забудьте прийти! 🎄\n\n"
-        f"🎁 <b>{esc(team_home)}</b> — <b>{esc(team_away)}</b>"
+        "⏳ <b>Внимание, до матча осталось 45 минут!</b>\n"
+        "Не забудьте прийти! 🧤\n\n"
+        f"🆚 <b>{esc(team_home)}</b> — <b>{esc(team_away)}</b>"
     )
 
 
 def raskatka_text(server_name, server_ip, server_port, server_password, team_home, team_away, color) -> str:
     return (
-        "🎄 <b>Калл! Раскатка!</b> 🎅\n\n"
-        f"❄️ <b>{esc(server_name)}</b>\n"
+        "🛷 <b>Калл! Раскатка!</b>\n\n"
+        f"🧊 <b>{esc(server_name)}</b>\n"
         f"🌐 IP сервера: <code>{esc(server_ip)}</code>\n"
         f"🔌 Port сервера: <code>{esc(server_port)}</code>\n"
         f"🔑 Password сервера: <code>{esc(server_password)}</code>\n\n"
@@ -840,25 +850,25 @@ async def build_profile_text(player) -> str:
         chat = await get_chat(player["team_chat_id"])
         logo = f"{chat['logo_emoji']} " if chat and chat["logo_emoji"] else ""
         league_badge = f" [{chat['league']}]" if chat else ""
-        team_name = f"{logo}<b>{esc(chat['name'])}</b>{league_badge}" if chat else "🆓 Free Agent"
+        team_name = f"{logo}<b>{esc(chat['name'])}</b>{league_badge}" if chat else "🐧 Free Agent"
     else:
-        team_name = "🆓 Free Agent"
+        team_name = "🐧 Free Agent"
 
     username = f"@{esc(player['username'])}" if player["username"] else "—"
 
     return (
-        "🎅 <b>Профиль игрока RPL / FPHL</b> 🎄\n"
-        "━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🏷 <b>Никнейм и Номер:</b> {nickname}\n"
-        f"🎁 <b>SteamID:</b> {steam_id}\n"
-        f"⛸️ <b>Команда:</b> {team_name}\n"
-        f"🔔 <b>Telegram:</b> {username}\n\n"
+        "🏒 <b>Профиль игрока RPL / FPHL</b>\n"
+        "❄️━━━━━━━━━━━━━━❄️\n\n"
+        f"🎿 <b>Никнейм и Номер:</b> {nickname}\n"
+        f"🛷 <b>SteamID:</b> {steam_id}\n"
+        f"🧣 <b>Команда:</b> {team_name}\n"
+        f"💬 <b>Telegram:</b> {username}\n\n"
         "<i>Для игр в лигах необходимо заполнить никнейм с номером и привязать SteamID!</i>"
     )
 
 
 # =========================================================
-#                  FSM-СОСТОЯНИЯ
+#                  FSM-СОСТОЯНИЯ АДМИНКИ И ПОЛЬЗОВАТЕЛЯ
 # =========================================================
 
 class AdminAuth(StatesGroup):
@@ -937,29 +947,29 @@ class ApplyCaptain(StatesGroup):
 
 
 # =========================================================
-#                       КЛАВИАТУРЫ (НОВОГОДНИЕ)
+#                       КЛАВИАТУРЫ
 # =========================================================
 
 def admin_main_menu() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="🎄 Открыть набор капитанов", callback_data="adm:open_captains")
     kb.button(text="🔒 Закрыть набор капитанов", callback_data="adm:close_captains")
-    kb.button(text="📂 Заявки капитанов", callback_data="adm:cap_apps:0")
-    kb.button(text="➕ Добавить команду", callback_data="adm:add_chat")
+    kb.button(text="🎁 Заявки капитанов", callback_data="adm:cap_apps:0")
+    kb.button(text="❄️ Добавить команду", callback_data="adm:add_chat")
     kb.button(text="👑 Чаты капитанов", callback_data="adm:captains_menu")
-    kb.button(text="❄️ Список команд", callback_data="adm:list_chats")
-    kb.button(text="🎅 Все игроки", callback_data="adm:all_players:0")
+    kb.button(text="📋 Список команд", callback_data="adm:list_chats")
+    kb.button(text="⛄️ Все игроки", callback_data="adm:all_players:0")
     kb.button(text="✏️ Ред. команду", callback_data="adm:edit_chat")
-    kb.button(text="🎁 Добавить матч", callback_data="adm:add_match")
-    kb.button(text="❄️ Список матчей", callback_data="adm:list_matches")
-    kb.button(text="🎁 Добавить сервер", callback_data="adm:add_server")
-    kb.button(text="❄️ Список серверов", callback_data="adm:list_servers")
-    kb.button(text="🔔 Привязать канал", callback_data="adm:add_channel")
-    kb.button(text="❄️ Список каналов", callback_data="adm:list_channels")
-    kb.button(text="⛄ Исключения", callback_data="adm:exceptions_menu")
-    kb.button(text="🎅 Ред. профиля", callback_data="adm:edit_profile")
-    kb.button(text="❄️ Забанить игрока", callback_data="adm:ban_player")
-    kb.button(text="❄️ Список банов", callback_data="adm:list_bans")
+    kb.button(text="🆚 Добавить матч", callback_data="adm:add_match")
+    kb.button(text="🗓 Список матчей", callback_data="adm:list_matches")
+    kb.button(text="🧊 Добавить сервер", callback_data="adm:add_server")
+    kb.button(text="🗄 Список серверов", callback_data="adm:list_servers")
+    kb.button(text="📡 Привязать канал", callback_data="adm:add_channel")
+    kb.button(text="🔗 Список каналов", callback_data="adm:list_channels")
+    kb.button(text="🧣 Исключения", callback_data="adm:exceptions_menu")
+    kb.button(text="🧤 Ред. профиля", callback_data="adm:edit_profile")
+    kb.button(text="🚫 Забанить игрока", callback_data="adm:ban_player")
+    kb.button(text="📋 Список банов", callback_data="adm:list_bans")
     kb.button(text="🔄 Сбросить всем SteamID", callback_data="adm:reset_steam_confirm")
     kb.button(text="🔁 Обновить whitelist", callback_data="adm:rebuild_wl")
     kb.adjust(2)
@@ -968,8 +978,8 @@ def admin_main_menu() -> InlineKeyboardMarkup:
 
 def league_choice_kb(prefix: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎄 RPL", callback_data=f"{prefix}:RPL")
-    kb.button(text="⛸️ FPHL", callback_data=f"{prefix}:FPHL")
+    kb.button(text="❄️ RPL", callback_data=f"{prefix}:RPL")
+    kb.button(text="🏒 FPHL", callback_data=f"{prefix}:FPHL")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -977,9 +987,9 @@ def league_choice_kb(prefix: str) -> InlineKeyboardMarkup:
 
 def ban_league_choice_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎄 Только RPL", callback_data="banleague:RPL")
-    kb.button(text="⛸️ Только FPHL", callback_data="banleague:FPHL")
-    kb.button(text="❄️ В обеих лигах (ALL)", callback_data="banleague:ALL")
+    kb.button(text="❄️ Только RPL", callback_data="banleague:RPL")
+    kb.button(text="🏒 Только FPHL", callback_data="banleague:FPHL")
+    kb.button(text="🚫 В обеих лигах (ALL)", callback_data="banleague:ALL")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -993,8 +1003,8 @@ def back_to_menu_kb() -> InlineKeyboardMarkup:
 
 def exceptions_menu_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="➕ Добавить исключение", callback_data="adm:add_exception")
-    kb.button(text="❄️ Список исключений", callback_data="adm:list_exceptions")
+    kb.button(text="❄️ Добавить исключение", callback_data="adm:add_exception")
+    kb.button(text="📋 Список исключений", callback_data="adm:list_exceptions")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -1013,8 +1023,8 @@ def exceptions_list_kb(exceptions) -> InlineKeyboardMarkup:
 def admin_player_card_kb(tg_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="✏️ Изменить Никнейм", callback_data=f"adm_pedit:nick:{tg_id}")
-    kb.button(text="🎁 Изменить SteamID", callback_data=f"adm_pedit:steam:{tg_id}")
-    kb.button(text="⛸️ Изменить Команду", callback_data=f"adm_pedit:team:{tg_id}")
+    kb.button(text="🛷 Изменить SteamID", callback_data=f"adm_pedit:steam:{tg_id}")
+    kb.button(text="🏒 Изменить Команду", callback_data=f"adm_pedit:team:{tg_id}")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -1022,7 +1032,7 @@ def admin_player_card_kb(tg_id: int) -> InlineKeyboardMarkup:
 
 def admin_teams_choice_kb(chats, tg_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="🆓 Free Agent (Без команды)", callback_data=f"adm_pedit_setteam:{tg_id}:0")
+    kb.button(text="🐧 Free Agent (Без команды)", callback_data=f"adm_pedit_setteam:{tg_id}:0")
     for c in chats:
         kb.button(text=f"[{c['league']}] {c['name']}", callback_data=f"adm_pedit_setteam:{tg_id}:{c['chat_id']}")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
@@ -1053,7 +1063,7 @@ def matches_list_kb(matches) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for m in matches:
         local_time = m["match_time"].astimezone(MSK)
-        label = f"{m['team_home_name']} 🎁 {m['team_away_name']} — {local_time.strftime('%d.%m %H:%M')} МСК"
+        label = f"{m['team_home_name']} 🆚 {m['team_away_name']} — {local_time.strftime('%d.%m %H:%M')} МСК"
         kb.button(text=label, callback_data=f"adm:match:{m['id']}")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
@@ -1071,8 +1081,8 @@ def match_card_kb(match_id: int) -> InlineKeyboardMarkup:
 def servers_choice_kb(servers) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for s in servers:
-        kb.button(text=f"❄️ {s['name']} ({s['ip']}:{s['port']})", callback_data=f"srv:{s['id']}")
-    kb.button(text="➕ Новый сервер", callback_data="adm:add_server_inline")
+        kb.button(text=f"🧊 {s['name']} ({s['ip']}:{s['port']})", callback_data=f"srv:{s['id']}")
+    kb.button(text="❄️ Новый сервер", callback_data="adm:add_server_inline")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -1090,7 +1100,7 @@ def servers_list_kb(servers) -> InlineKeyboardMarkup:
 def edit_chat_menu_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="✏️ Изменить название", callback_data="editchat:name")
-    kb.button(text="🎄 Изменить эмодзи-лого", callback_data="editchat:emoji")
+    kb.button(text="🖼 Изменить эмодзи-лого", callback_data="editchat:emoji")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -1118,12 +1128,12 @@ def profile_menu_kb(player=None, active_recruitment=None) -> InlineKeyboardMarku
     kb = InlineKeyboardBuilder()
     if active_recruitment:
         season_text = active_recruitment['season']
-        kb.button(text=f"🎄 Подать заявку на капитана RPL {season_text} сезон", callback_data="cap_apply:start")
+        kb.button(text=f"🖋 Подать заявку на капитана RPL {season_text} сезон", callback_data="cap_apply:start")
     if not (player and player["steam_id"]):
-        kb.button(text="🎁 Привязать SteamID", callback_data="profile:steamid")
+        kb.button(text="🔗 Привязать SteamID", callback_data="profile:steamid")
     kb.button(text="✏️ Указать Ник и Номер", callback_data="profile:nickname")
-    kb.button(text="⛸️ Составы команд", callback_data="profile:teams")
-    kb.button(text="❄️ Моя история команд", callback_data="profile:history")
+    kb.button(text="📋 Составы команд", callback_data="profile:teams")
+    kb.button(text="📜 Моя история команд", callback_data="profile:history")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1132,7 +1142,7 @@ def captain_app_user_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="✏️ Редактировать заявку", callback_data="cap_apply:edit")
     kb.button(text="🗑 Удалить заявку", callback_data="cap_apply:delete_confirm")
-    kb.button(text="🏠 В профиль", callback_data="profile:menu")
+    kb.button(text="🛖 В профиль", callback_data="profile:menu")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1150,13 +1160,13 @@ def teams_list_kb(chats) -> InlineKeyboardMarkup:
 def team_roster_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="⬅️ К списку команд", callback_data="profile:teams")
-    kb.button(text="🏠 В профиль", callback_data="profile:menu")
+    kb.button(text="🛖 В профиль", callback_data="profile:menu")
     kb.adjust(1)
     return kb.as_markup()
 
 
 # =========================================================
-#                    РОУТЕРЫ
+#                    ХЕНДЛЕРЫ И РОУТЕРЫ
 # =========================================================
 
 start_router = Router()
@@ -1167,6 +1177,8 @@ dm_router = Router()
 team_chat_router = Router()
 
 dm_router.message.filter(F.chat.type == "private")
+auth_router.message.filter(F.chat.type == "private")
+panel_router.message.filter(F.chat.type == "private")
 team_chat_router.message.filter(F.chat.type.in_({"group", "supergroup"}))
 team_chat_router.chat_member.filter(F.chat.type.in_({"group", "supergroup"}))
 
@@ -1177,55 +1189,41 @@ def is_authed(user_id: int) -> bool:
     return user_id in AUTHED_ADMINS
 
 
+async def require_text(handler, event: Message, data):
+    if data.get("raw_state") and not event.text:
+        await event.answer("❄️ Пришлите ответ обычным текстом (или /cancel).")
+        return
+    return await handler(event, data)
+
+
+for _router in (auth_router, panel_router, dm_router):
+    _router.message.middleware(require_text)
+
+
 @start_router.message(CommandStart(), F.chat.type != "private")
 async def cmd_start_chat(message: Message):
     text = (
-        "🎅 <b>Привет!</b> 🎄\n\n"
+        "☃️ <b>Привет!</b>\n\n"
         "Данный бот предназначен для автоматизации раскаток, ведения составов и уведомлений RPL / FPHL.\n\n"
-        f"🃏 Играйте в наш коллекционный бот карточек игроков Puck — {PUCK_BOT_USERNAME}"
+        f"🎁 Играйте в наш коллекционный бот карточек игроков Puck — {PUCK_BOT_USERNAME}"
     )
     await message.answer(text)
 
-
-# =========================================================
-#                 КОМАНДА /getid (ПОКАЗ ID ЧАТА)
-# =========================================================
 
 @start_router.message(Command("getid"))
+@channel_router.channel_post(Command("getid"))
 async def cmd_getid(message: Message):
-    chat_id = message.chat.id
-    chat_type = message.chat.type
-    chat_title = message.chat.title or message.chat.full_name or "—"
-
-    type_map = {
-        "private": "личные сообщения",
-        "group": "группа",
-        "supergroup": "супергруппа",
-        "channel": "канал",
-    }
-    type_ru = type_map.get(chat_type, chat_type)
-
-    text = (
-        "🆔 <b>Информация о чате</b>\n"
-        "━━━━━━━━━━━━━━━━━━━\n\n"
-        f"❄️ <b>Тип:</b> {esc(type_ru)}\n"
-        f"🎄 <b>Название:</b> {esc(chat_title)}\n"
-        f"🎁 <b>ID:</b> <code>{chat_id}</code>"
-    )
+    text = f"❄️ ID этого чата: <code>{message.chat.id}</code>"
+    if message.is_topic_message:
+        text += f"\n🧊 ID темы: <code>{message.message_thread_id}</code>"
     await message.answer(text)
 
 
-@channel_router.channel_post(Command("getid"))
-async def cmd_getid_channel(message: Message):
-    await message.answer(
-        f"🆔 <b>ID канала:</b> <code>{message.chat.id}</code>\n"
-        f"🎄 <b>Название:</b> {esc(message.chat.title or '—')}"
-    )
+@start_router.message(Command("cancel"), F.chat.type == "private")
+async def cmd_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❄️ Действие отменено.")
 
-
-# =========================================================
-#                  КАНАЛЫ (ПЕРЕСЫЛКА)
-# =========================================================
 
 def _has_allowed_hashtag(text: str) -> bool:
     if not text:
@@ -1253,10 +1251,10 @@ async def on_channel_post(message: Message, bot: Bot):
 @start_router.message(Command("lineup"))
 async def cmd_lineup(message: Message):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎄 RPL", callback_data="lineup_league:RPL")
-    kb.button(text="⛸️ FPHL", callback_data="lineup_league:FPHL")
+    kb.button(text="❄️ RPL", callback_data="lineup_league:RPL")
+    kb.button(text="🏒 FPHL", callback_data="lineup_league:FPHL")
     kb.adjust(2)
-    await message.answer("⛸️ <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
+    await message.answer("🏒 <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
 
 
 @start_router.callback_query(F.data.startswith("lineup_league:"))
@@ -1272,28 +1270,24 @@ async def cb_lineup_league(call: CallbackQuery):
         kb.button(text=f"{logo}{c['name']}", callback_data=f"team_view:{c['chat_id']}")
     kb.button(text="⬅️ Выбор лиги", callback_data="lineup_back")
     kb.adjust(1)
-    await call.message.edit_text(f"⛸️ <b>Команды лиги {league}:</b>", reply_markup=kb.as_markup())
+    await call.message.edit_text(f"🏒 <b>Команды лиги {league}:</b>", reply_markup=kb.as_markup())
     await call.answer()
 
 
 @start_router.callback_query(F.data == "lineup_back")
 async def cb_lineup_back(call: CallbackQuery):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎄 RPL", callback_data="lineup_league:RPL")
-    kb.button(text="⛸️ FPHL", callback_data="lineup_league:FPHL")
+    kb.button(text="❄️ RPL", callback_data="lineup_league:RPL")
+    kb.button(text="🏒 FPHL", callback_data="lineup_league:FPHL")
     kb.adjust(2)
-    await call.message.edit_text("⛸️ <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
+    await call.message.edit_text("🏒 <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
     await call.answer()
 
-
-# =========================================================
-#                       АВТОРИЗАЦИЯ
-# =========================================================
 
 @auth_router.message(Command("adminkarpl"))
 async def cmd_admin(message: Message, state: FSMContext):
     if is_authed(message.from_user.id):
-        await message.answer("🎅 <b>Админ-панель RPL / FPHL</b> 🎄", reply_markup=admin_main_menu())
+        await message.answer("🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
         return
     await state.set_state(AdminAuth.waiting_login)
     await message.answer("🎅 Введите <b>логин</b>:")
@@ -1311,13 +1305,17 @@ async def process_login(message: Message, state: FSMContext):
 
 @auth_router.message(AdminAuth.waiting_password)
 async def process_password(message: Message, state: FSMContext):
+    try:
+        await message.delete()
+    except Exception:
+        pass
     if message.text != ADMIN_PASSWORD:
         await message.answer("❌ Неверный пароль. Попробуйте ещё раз /adminkarpl")
         await state.clear()
         return
     AUTHED_ADMINS.add(message.from_user.id)
     await state.clear()
-    await message.answer("✅ Доступ разрешён!\n\n🎅 <b>Админ-панель RPL / FPHL</b> 🎄", reply_markup=admin_main_menu())
+    await message.answer("✅ Доступ разрешён!\n\n🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
 
 
 @panel_router.callback_query.middleware()
@@ -1338,7 +1336,7 @@ async def check_authed_msg(handler, event: Message, data):
 @panel_router.callback_query(F.data == "adm:menu")
 async def cb_menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await call.message.edit_text("🎅 <b>Админ-панель RPL / FPHL</b> 🎄", reply_markup=admin_main_menu())
+    await call.message.edit_text("🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
     await call.answer()
 
 
@@ -1350,25 +1348,6 @@ async def cb_admin_open_captains(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         "🎄 <b>Открытие набора капитанов</b>\n\n"
         "1️⃣ Введите <b>юзернейм канала лиги</b> (например, <code>@rpl_channel</code>):",
-        reply_markup=back_to_menu_kb(),
-    )
-    await call.answer()
-
-
-@panel_router.callback_query(F.data == "adm:close_captains")
-async def cb_admin_close_captains(call: CallbackQuery):
-    rec = await get_active_recruitment()
-    if not rec:
-        await call.answer("Активного набора сейчас нет.", show_alert=True)
-        return
-
-    await close_recruitment()
-    await call.message.edit_text(
-        "🔒 <b>Набор капитанов успешно закрыт!</b>\n\n"
-        f"🎄 <b>Сезон:</b> {esc(rec['season'])}\n"
-        f"🔔 <b>Канал:</b> <code>{esc(rec['channel_username'])}</code>\n\n"
-        "ℹ️ Кнопка подачи заявки больше не отображается у игроков.\n"
-        "📂 Уже поданные заявки остаются доступны в разделе «Заявки капитанов».",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -1388,28 +1367,55 @@ async def process_recruitment_channel(message: Message, state: FSMContext):
 async def process_recruitment_season(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     channel = data.get("rec_channel", "")
-    season = message.text.strip()
+    season = re.sub(r"\s*сезон\s*$", "", message.text.strip(), flags=re.I)
     await state.clear()
 
     rec = await create_recruitment(channel, season)
     await message.answer(
         f"✅ <b>Набор капитанов успешно открыт!</b>\n"
-        f"📢 Канал: <code>{esc(rec['channel_username'])}</code>\n"
-        f"🎄 Сезон: <b>{esc(rec['season'])}</b>\n\n"
-        "🚀 Запущена рассылка игрокам..."
+        f"🎄 Канал: <code>{esc(rec['channel_username'])}</code>\n"
+        f"❄️ Сезон: <b>{esc(rec['season'])}</b>\n\n"
+        "🛷 Запущена рассылка игрокам..."
     )
 
-    asyncio.create_task(broadcast_captain_recruitment(bot, rec['channel_username'], rec['season']))
+    spawn(broadcast_captain_recruitment(bot, rec['channel_username'], rec['season']))
+
+
+@panel_router.callback_query(F.data == "adm:close_captains")
+async def cb_close_captains_confirm(call: CallbackQuery):
+    rec = await get_active_recruitment()
+    if not rec:
+        await call.answer("Сейчас нет открытого набора.", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔒 Да, закрыть", callback_data="adm:close_captains_yes")
+    kb.button(text="⬅️ В меню", callback_data="adm:menu")
+    kb.adjust(1)
+    await call.message.edit_text(
+        f"Закрыть набор капитанов на сезон <b>{esc(rec['season'])}</b>?",
+        reply_markup=kb.as_markup(),
+    )
+    await call.answer()
+
+
+@panel_router.callback_query(F.data == "adm:close_captains_yes")
+async def cb_close_captains(call: CallbackQuery):
+    await close_recruitment()
+    await call.message.edit_text(
+        "🔒 <b>Набор капитанов закрыт.</b>\nПоданные заявки сохранены.",
+        reply_markup=back_to_menu_kb(),
+    )
+    await call.answer()
 
 
 async def broadcast_captain_recruitment(bot: Bot, channel: str, season: str):
     text = (
-        f"🎄 <b>Открыт набор капитанов на {esc(season)} сезон!</b> 🎅\n\n"
-        f"🔔 Официальный канал лиги: {esc(channel)}\n\n"
+        f"🌨 <b>Открыт набор капитанов на {esc(season)} сезон!</b>\n\n"
+        f"🎄 Официальный канал лиги: {esc(channel)}\n\n"
         "Если вы хотите создать и возглавить команду в новом сезоне — нажимайте кнопку ниже и подавайте заявку!"
     )
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"🎄 Подать заявку на капитана RPL {season} сезон", callback_data="cap_apply:start")
+    kb.button(text=f"🖋 Подать заявку на капитана RPL {season} сезон", callback_data="cap_apply:start")
 
     player_ids = await get_all_known_player_ids()
     sent_count = 0
@@ -1420,18 +1426,19 @@ async def broadcast_captain_recruitment(bot: Bot, channel: str, season: str):
             await asyncio.sleep(0.05)
         except Exception:
             pass
-    logging.info(f"🎄 Рассылка о наборе капитанов завершена. Отправлено: {sent_count}/{len(player_ids)}")
+    logging.info(f"🎄 Рассылка о наборе капитанов завершена. Успешно отправлено: {sent_count}/{len(player_ids)}")
 
 
 @panel_router.callback_query(F.data.startswith("adm:cap_apps:"))
-async def cb_admin_list_cap_apps(call: CallbackQuery):
-    page = int(call.data.split(":")[2])
+async def cb_admin_list_cap_apps(call: CallbackQuery, page: int | None = None):
+    if page is None:
+        page = int(call.data.split(":")[2])
     limit = 10
     offset = page * limit
     apps, total = await get_all_captain_applications(limit, offset)
 
     if not apps:
-        await call.message.edit_text("📂 Поданных заявок на капитана пока нет.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🎁 Поданных заявок на капитана пока нет.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
 
@@ -1449,7 +1456,7 @@ async def cb_admin_list_cap_apps(call: CallbackQuery):
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
 
-    text = f"📂 <b>Заявки на капитанов ({total}):</b> (Стр. {page + 1}/{total_pages})"
+    text = f"🎁 <b>Заявки на капитанов ({total}):</b> (Стр. {page + 1}/{total_pages})"
     await call.message.edit_text(text, reply_markup=kb.as_markup())
     await call.answer()
 
@@ -1467,14 +1474,14 @@ async def cb_admin_view_cap_app(call: CallbackQuery):
 
     text = (
         f"📋 <b>Заявка на капитана #{app['id']}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤 <b>Игрок (TG):</b> {esc(app['full_name'])} ({user_tag})\n"
+        "❄️━━━━━━━━━━━━━━❄️\n\n"
+        f"🧤 <b>Игрок (TG):</b> {esc(app['full_name'])} ({user_tag})\n"
         f"🆔 <b>TG ID:</b> <code>{app['tg_id']}</code>\n"
-        f"🎄 <b>Сезон:</b> {esc(app['season'])}\n\n"
-        f"🏷 <b>Ваш Nickname:</b> {esc(app['nickname'])}\n"
-        f"⛄ <b>Ваши часы:</b> {esc(app['hours'])}\n"
-        f"❄️ <b>Ваш Опыт:</b> {esc(app['experience'])}\n"
-        f"⛸️ <b>Ваша команда:</b> {esc(app['team_name'])}\n\n"
+        f"❄️ <b>Сезон:</b> {esc(app['season'])}\n\n"
+        f"🎿 <b>Ваш Nickname:</b> {esc(app['nickname'])}\n"
+        f"⏳ <b>Ваши часы:</b> {esc(app['hours'])}\n"
+        f"📜 <b>Ваш Опыт:</b> {esc(app['experience'])}\n"
+        f"🧣 <b>Ваша команда:</b> {esc(app['team_name'])}\n\n"
         f"🕒 <b>Дата подачи:</b> {created}"
     )
 
@@ -1491,19 +1498,18 @@ async def cb_admin_view_cap_app(call: CallbackQuery):
 async def cb_admin_del_cap_app(call: CallbackQuery):
     app_id = int(call.data.split(":")[2])
     await delete_captain_application_by_id(app_id)
-    await call.answer("🗑 Заявка удалена", show_alert=True)
-    await cb_admin_list_cap_apps(call)
+    await cb_admin_list_cap_apps(call, 0)
 
 
-# ---------- ОСТАЛЬНЫЕ АДМИН-ХЕНДЛЕРЫ ----------
+# ---------- ВСЕ ОСТАЛЬНЫЕ АДМИН-ХЕНДЛЕРЫ ----------
 
 @panel_router.callback_query(F.data == "adm:rebuild_wl")
 async def cb_rebuild_whitelist(call: CallbackQuery):
     await call.answer("⏳ Обновляю whitelist в фоне...")
-    asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
     await call.message.edit_text(
         "✅ <b>Обновление whitelist запущено в фоне.</b>\n"
-        "Проверь логи через 5–10 секунд, чтобы увидеть результат.",
+        "Проверь логи Railway через 5–10 секунд, чтобы увидеть результат.",
         reply_markup=back_to_menu_kb(),
     )
 
@@ -1526,10 +1532,10 @@ async def cb_admin_all_players(call: CallbackQuery):
         team = f"[{p['team_league']}] {esc(p['team_name'])}" if p["team_name"] else "Free Agent"
         steam = f"<code>{esc(p['steam_id'])}</code>" if p["steam_id"] else "❌"
         user = f"@{esc(p['username'])}" if p["username"] else f"ID:{p['tg_id']}"
-        lines.append(f"👤 <b>{nick}</b> ({user})\n   ↳ Команда: {team} | SteamID: {steam}")
+        lines.append(f"🧤 <b>{nick}</b> ({user})\n   ↳ Команда: {team} | SteamID: {steam}")
 
     total_pages = (total + limit - 1) // limit
-    text = f"🎅 <b>Все зарегистрированные игроки ({total}):</b> (Стр. {page + 1}/{total_pages})\n━━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(lines)
+    text = f"⛄️ <b>Все зарегистрированные игроки ({total}):</b> (Стр. {page + 1}/{total_pages})\n❄️━━━━━━━━━━━━━━❄️\n\n" + "\n\n".join(lines)
 
     kb = InlineKeyboardBuilder()
     if page > 0:
@@ -1546,7 +1552,7 @@ async def cb_admin_all_players(call: CallbackQuery):
 @panel_router.callback_query(F.data == "adm:reset_steam_confirm")
 async def cb_admin_reset_steam_confirm(call: CallbackQuery):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🔥 ДА, СБРОСИТЬ ВСЕМ", callback_data="adm:reset_steam_execute")
+    kb.button(text="🌨 ДА, СБРОСИТЬ ВСЕМ", callback_data="adm:reset_steam_execute")
     kb.button(text="❌ Отмена", callback_data="adm:menu")
     kb.adjust(1)
 
@@ -1564,19 +1570,19 @@ async def cb_admin_reset_steam_execute(call: CallbackQuery, bot: Bot):
     async with _pool.acquire() as conn:
         await conn.execute("UPDATE players SET steam_id = NULL")
 
-    asyncio.create_task(rebuild_whitelist_file())
+    spawn(rebuild_whitelist_file())
 
     await call.message.edit_text(
         "✅ Все SteamID сброшены! Whitelist обновится в фоне. Запущена рассылка...",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
-    asyncio.create_task(broadcast_steam_reset(bot))
+    spawn(broadcast_steam_reset(bot))
 
 
 async def broadcast_steam_reset(bot: Bot):
     reset_text = (
-        "🎄 <b>ВНИМАНИЕ ВСЕМ ИГРОКАМ!</b> 🎅\n\n"
+        "🎄 <b>ВНИМАНИЕ ВСЕМ ИГРОКАМ!</b>\n\n"
         "Администрация лиги выполнила <b>сброс SteamID</b> для всех игроков.\n"
         "Пожалуйста, зайдите в личные сообщения бота и привяжите ваш <b>SteamID</b> заново!"
     )
@@ -1600,7 +1606,7 @@ async def broadcast_steam_reset(bot: Bot):
     all_player_ids = await get_all_known_player_ids()
     for tg_id in all_player_ids:
         kb = InlineKeyboardBuilder()
-        kb.button(text="🎁 Привязать SteamID", callback_data="profile:steamid")
+        kb.button(text="🔗 Привязать SteamID", callback_data="profile:steamid")
         try:
             await bot.send_message(tg_id, reset_text, reply_markup=kb.as_markup())
             await asyncio.sleep(0.05)
@@ -1617,8 +1623,8 @@ async def cb_captains_menu(call: CallbackQuery):
     text = "👑 <b>Настройка капитанских чатов</b>\n\n" + ("\n".join(lines) if lines else "<i>Чаты еще не настроены</i>")
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="➕ Задать капитанскую RPL", callback_data="adm:set_cap:RPL")
-    kb.button(text="➕ Задать капитанскую FPHL", callback_data="adm:set_cap:FPHL")
+    kb.button(text="❄️ Задать капитанскую RPL", callback_data="adm:set_cap:RPL")
+    kb.button(text="❄️ Задать капитанскую FPHL", callback_data="adm:set_cap:FPHL")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
 
@@ -1632,7 +1638,7 @@ async def cb_set_captain_prompt(call: CallbackQuery, state: FSMContext):
     await state.update_data(cap_league=league)
     await state.set_state(AddCaptainsChat.waiting_id)
     await call.message.edit_text(
-        f"👑 <b>Привязка капитанского чата {league}</b>\n\nПришлите ID чата (например: -1001234567890):",
+        f"👑 <b>Привязка капитанского чата {league}</b>\n\nПришлите ID чата Капитанской (например: -1001234567890):",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -1655,7 +1661,7 @@ async def process_captain_chat_id(message: Message, state: FSMContext):
 
 @panel_router.callback_query(F.data == "adm:exceptions_menu")
 async def cb_exceptions_menu(call: CallbackQuery):
-    await call.message.edit_text("⛄ <b>Управление исключениями (мультичат)</b>", reply_markup=exceptions_menu_kb())
+    await call.message.edit_text("🧣 <b>Управление исключениями (мультичат)</b>", reply_markup=exceptions_menu_kb())
     await call.answer()
 
 
@@ -1663,7 +1669,7 @@ async def cb_exceptions_menu(call: CallbackQuery):
 async def cb_add_exception_prompt(call: CallbackQuery, state: FSMContext):
     await state.set_state(AdminExceptions.waiting_target)
     await call.message.edit_text(
-        "➕ <b>Добавление исключения</b>\n\n"
+        "❄️ <b>Добавление исключения</b>\n\n"
         "Пришлите TG ID или @username игрока, которому разрешено находиться сразу в нескольких чатах команд:",
         reply_markup=back_to_menu_kb(),
     )
@@ -1691,7 +1697,7 @@ async def process_add_exception(message: Message, state: FSMContext):
     await add_exception_db(target_id)
     await state.clear()
     await message.answer(
-        f"✅ Игрок <code>{target_id}</code> успешно добавлен в исключения!",
+        f"✅ Игрок <code>{target_id}</code> успешно добавлен в исключения! Теперь ему можно состоять в нескольких чатах.",
         reply_markup=admin_main_menu(),
     )
 
@@ -1708,10 +1714,10 @@ async def cb_list_exceptions(call: CallbackQuery):
     for ex in ex_list:
         username = f"@{esc(ex['username'])}" if ex["username"] else "—"
         nickname = esc(ex["nickname"]) if ex["nickname"] else esc(ex["first_name"] or "Игрок")
-        lines.append(f"⛄ <b>{nickname}</b> (<code>{ex['tg_id']}</code> | {username})")
+        lines.append(f"🧣 <b>{nickname}</b> (<code>{ex['tg_id']}</code> | {username})")
 
     await call.message.edit_text(
-        "❄️ <b>Игроки в исключениях (мультичат):</b>\n\n" + "\n".join(lines),
+        "📋 <b>Игроки в исключениях (мультичат):</b>\n\n" + "\n".join(lines),
         reply_markup=exceptions_list_kb(ex_list),
     )
     await call.answer()
@@ -1726,7 +1732,7 @@ async def cb_delete_exception(call: CallbackQuery):
     if not ex_list:
         await call.message.edit_text("📋 Список исключений пуст.", reply_markup=exceptions_menu_kb())
         return
-    await call.message.edit_text("❄️ <b>Игроки в исключениях:</b>", reply_markup=exceptions_list_kb(ex_list))
+    await call.message.edit_text("📋 <b>Игроки в исключениях:</b>", reply_markup=exceptions_list_kb(ex_list))
 
 
 async def show_admin_player_card(message_or_call, tg_id: int):
@@ -1736,7 +1742,7 @@ async def show_admin_player_card(message_or_call, tg_id: int):
         player = await get_player(tg_id)
 
     profile_text = await build_profile_text(player)
-    text = f"🎅 <b>Редактирование профиля игрока</b>\n\n{profile_text}"
+    text = f"🧤 <b>Редактирование профиля игрока</b>\n\n{profile_text}"
 
     if isinstance(message_or_call, Message):
         await message_or_call.answer(text, reply_markup=admin_player_card_kb(tg_id))
@@ -1748,7 +1754,7 @@ async def show_admin_player_card(message_or_call, tg_id: int):
 async def cb_edit_profile_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(AdminEditProfile.waiting_target)
     await call.message.edit_text(
-        "🎅 <b>Редактор профиля</b>\n\nПришлите TG ID или @username игрока:",
+        "🧤 <b>Редактор профиля</b>\n\nПришлите TG ID или @username игрока, чей профиль вы хотите изменить:",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -1769,7 +1775,7 @@ async def process_edit_profile_target(message: Message, state: FSMContext):
             target_id = None
 
     if not target_id:
-        await message.answer("❌ Игрок не найден. Пришлите числовой TG ID или @username:")
+        await message.answer("❌ Игрок не найден. Пришлите числовой TG ID или корректный @username:")
         return
 
     await state.clear()
@@ -1812,7 +1818,7 @@ async def cb_edit_p_steam_prompt(call: CallbackQuery, state: FSMContext):
     await state.update_data(pedit_target=tg_id)
     await state.set_state(AdminEditProfile.waiting_steamid)
     await call.message.edit_text(
-        f"🎁 <b>Изменение SteamID (TG ID: <code>{tg_id}</code>)</b>\n\n"
+        f"🛷 <b>Изменение SteamID (TG ID: <code>{tg_id}</code>)</b>\n\n"
         "Пришлите новый SteamID для этого игрока:",
         reply_markup=back_to_menu_kb(),
     )
@@ -1830,13 +1836,18 @@ async def process_admin_set_steamid(message: Message, state: FSMContext, bot: Bo
 
     new_steam = message.text.strip()
     if not is_valid_steam_id(new_steam):
-        await message.answer("❌ Неверный формат SteamID! Попробуйте еще раз:")
+        await message.answer("❌ Неверный формат SteamID! Не присылайте ссылки на steam. Попробуйте еще раз:")
+        return
+
+    existing = await get_player_by_steam_id(new_steam)
+    if existing and existing["tg_id"] != tg_id:
+        await message.answer("❌ Этот SteamID уже занят. Пришлите другой или /cancel:")
         return
 
     await set_player_steam(tg_id, new_steam)
     await state.clear()
     await sync_player_chats_and_team(bot, tg_id, notify=False)
-    await message.answer("✅ SteamID игрока обновлён!")
+    await message.answer("✅ SteamID игрока обновлён! VPS подхватит обновление в течение ~30 секунд.")
     await show_admin_player_card(message, tg_id)
 
 
@@ -1845,8 +1856,8 @@ async def cb_edit_p_team_prompt(call: CallbackQuery):
     tg_id = int(call.data.split(":")[2])
     chats = await get_chats()
     await call.message.edit_text(
-        f"⛸️ <b>Изменение команды игрока (TG ID: <code>{tg_id}</code>)</b>\n\n"
-        "Выберите новую команду:",
+        f"🏒 <b>Изменение команды игрока (TG ID: <code>{tg_id}</code>)</b>\n\n"
+        "Выберите новую команду для игрока:",
         reply_markup=admin_teams_choice_kb(chats, tg_id),
     )
     await call.answer()
@@ -1875,7 +1886,7 @@ async def cb_edit_p_set_team(call: CallbackQuery):
 async def cb_add_chat(call: CallbackQuery, state: FSMContext):
     await state.set_state(AddChat.waiting_league)
     await call.message.edit_text(
-        "➕ <b>Создание команды</b>\n\n1️⃣ Выберите лигу:",
+        "❄️ <b>Создание команды</b>\n\n1️⃣ Выберите лигу:",
         reply_markup=league_choice_kb("pick_league"),
     )
     await call.answer()
@@ -1902,7 +1913,7 @@ async def process_chat_id(message: Message, state: FSMContext):
         return
     await state.update_data(chat_id=chat_id)
     await state.set_state(AddChat.waiting_name)
-    await message.answer("✏️ Пришлите <b>название</b> команды:")
+    await message.answer("✏️ Пришлите <b>название</b> команды (например, «Динамо Москва»):")
 
 
 @panel_router.message(AddChat.waiting_name)
@@ -1923,8 +1934,8 @@ async def cb_list_chats(call: CallbackQuery):
         await call.message.edit_text("📋 Пока нет ни одной добавленной команды.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
-    lines = [f"⛸️ [{c['league']}] <b>{esc(c['name'])}</b> — <code>{c['chat_id']}</code>" for c in chats]
-    await call.message.edit_text("❄️ <b>Список команд:</b>\n\n" + "\n".join(lines), reply_markup=back_to_menu_kb())
+    lines = [f"🏒 [{c['league']}] <b>{esc(c['name'])}</b> — <code>{c['chat_id']}</code>" for c in chats]
+    await call.message.edit_text("📋 <b>Список команд:</b>\n\n" + "\n".join(lines), reply_markup=back_to_menu_kb())
     await call.answer()
 
 
@@ -1980,7 +1991,7 @@ async def cb_edit_chat_emoji_prompt(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(EditChat.waiting_emoji)
     await call.message.edit_text(
-        "Пришлите сообщение с одним premium-эмодзи (логотип команды).\n"
+        "Пришлите сообщение, содержащее один premium-эмодзи (логотип команды).\n"
         "Просто отправьте этот эмодзи обычным сообщением."
     )
     await call.answer()
@@ -1990,10 +2001,10 @@ async def cb_edit_chat_emoji_prompt(call: CallbackQuery, state: FSMContext):
 async def process_edit_chat_emoji(message: Message, state: FSMContext, bot: Bot):
     entity = next((e for e in (message.entities or []) if e.type == "custom_emoji"), None)
     if not entity or not message.text:
-        await message.answer("❌ Не найден premium-эмодзи. Отправьте сообщение с custom emoji.")
+        await message.answer("❌ Не найден premium-эмодзи. Отправьте сообщение, содержащее custom emoji.")
         return
 
-    emoji_char = message.text[entity.offset: entity.offset + entity.length]
+    emoji_char = entity.extract_from(message.text)
     data = await state.get_data()
     chat_id = data.get("edit_chat_id")
     if not chat_id:
@@ -2007,18 +2018,15 @@ async def process_edit_chat_emoji(message: Message, state: FSMContext, bot: Bot)
 
     chat_info = await get_chat(chat_id)
     team_name = chat_info["name"] if chat_info else ""
-    try:
-        entities = [MessageEntity(type="custom_emoji", offset=0, length=len(emoji_char), custom_emoji_id=entity.custom_emoji_id)]
-        await bot.send_message(chat_id, f"{emoji_char} Логотип команды «<b>{esc(team_name)}</b>» обновлён!", entities=entities)
-    except Exception as e:
-        logging.warning(f"Не удалось отправить логотип в чат {chat_id}: {e}")
+    logo = f'<tg-emoji emoji-id="{entity.custom_emoji_id}">{emoji_char}</tg-emoji>'
+    await _send_safe(bot, chat_id, f"{logo} Логотип команды «<b>{esc(team_name)}</b>» обновлён!")
 
 
 @panel_router.callback_query(F.data == "adm:add_server")
 async def cb_add_server(call: CallbackQuery, state: FSMContext):
     await state.set_state(AddServer.waiting_name)
     await call.message.edit_text(
-        "❄️ <b>Новый сервер</b>\n\n1️⃣ Пришлите <b>название</b> сервера:",
+        "🧊 <b>Новый сервер</b>\n\n1️⃣ Пришлите <b>название</b> сервера (например, «Сервер #1»):",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -2028,7 +2036,7 @@ async def cb_add_server(call: CallbackQuery, state: FSMContext):
 async def cb_add_server_inline(call: CallbackQuery, state: FSMContext):
     await state.update_data(resume_match=True)
     await state.set_state(AddServer.waiting_name)
-    await call.message.edit_text("❄️ <b>Новый сервер</b>\n\n1️⃣ Пришлите <b>название</b> сервера:")
+    await call.message.edit_text("🧊 <b>Новый сервер</b>\n\n1️⃣ Пришлите <b>название</b> сервера:")
     await call.answer()
 
 
@@ -2089,9 +2097,9 @@ async def process_server_password(message: Message, state: FSMContext):
         local_time = match["match_time"].astimezone(MSK)
         text = (
             "✅ <b>Сервер сохранён и матч создан!</b>\n\n"
-            f"🎁 <b>{esc(match['team_home_name'])}</b> — <b>{esc(match['team_away_name'])}</b>\n"
+            f"🆚 <b>{esc(match['team_home_name'])}</b> — <b>{esc(match['team_away_name'])}</b>\n"
             f"🕒 {local_time.strftime('%d.%m.%Y %H:%M')} МСК\n"
-            f"❄️ {esc(match['server_name'])}\n\n"
+            f"🧊 {esc(match['server_name'])}\n\n"
             "Уведомления за 45 и 15 минут будут отправлены автоматически! 🔔"
         )
         await message.answer(text, reply_markup=admin_main_menu())
@@ -2105,11 +2113,11 @@ async def process_server_password(message: Message, state: FSMContext):
 async def cb_list_servers(call: CallbackQuery):
     servers = await get_servers()
     if not servers:
-        await call.message.edit_text("❄️ Пока нет сохранённых серверов.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🗄 Пока нет сохранённых серверов.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
     await call.message.edit_text(
-        "❄️ <b>Серверы</b> (нажмите, чтобы удалить):",
+        "🗄 <b>Серверы</b> (нажмите, чтобы удалить):",
         reply_markup=servers_list_kb(servers),
     )
     await call.answer()
@@ -2122,9 +2130,9 @@ async def cb_delete_server(call: CallbackQuery):
     await call.answer("🗑 Сервер удалён", show_alert=True)
     servers = await get_servers()
     if not servers:
-        await call.message.edit_text("❄️ Пока нет сохранённых серверов.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🗄 Пока нет сохранённых серверов.", reply_markup=back_to_menu_kb())
         return
-    await call.message.edit_text("❄️ <b>Серверы:</b>", reply_markup=servers_list_kb(servers))
+    await call.message.edit_text("🗄 <b>Серверы:</b>", reply_markup=servers_list_kb(servers))
 
 
 @panel_router.callback_query(F.data == "adm:add_match")
@@ -2132,14 +2140,14 @@ async def cb_add_match(call: CallbackQuery, state: FSMContext):
     chats = await get_chats()
     if len(chats) < 2:
         await call.message.edit_text(
-            "❌ Нужно как минимум 2 добавленных чата.",
+            "❌ Нужно как минимум 2 добавленных чата для создания матча.",
             reply_markup=back_to_menu_kb(),
         )
         await call.answer()
         return
     await state.set_state(AddMatch.waiting_team1)
     await call.message.edit_text(
-        "🎁 <b>Новый матч</b>\n\n1️⃣ Выберите <b>хозяев (ред)</b>:",
+        "🆚 <b>Новый матч</b>\n\n1️⃣ Выберите <b>хозяев (ред)</b>:",
         reply_markup=chats_choice_kb(chats, "team1"),
     )
     await call.answer()
@@ -2170,9 +2178,9 @@ async def cb_pick_team2(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         f"1️⃣ Хозяева: <b>{esc(data['team1_name'])}</b> ✅\n"
         f"2️⃣ Гости: <b>{esc(chat['name'])}</b> ✅\n\n"
-        "3️⃣ Пришлите <b>дату и время матча по МСК</b>:\n"
+        "3️⃣ Пришлите <b>дату и время матча по МСК</b> в формате:\n"
         "<code>ДД.ММ.ГГГГ ЧЧ:ММ</code>\n\n"
-        "Например: <code>25.08.2026 20:30</code>",
+        "Например: <code>25.12.2026 20:30</code>",
     )
     await call.answer()
 
@@ -2183,7 +2191,7 @@ async def process_match_datetime(message: Message, state: FSMContext):
         naive_dt = datetime.strptime(message.text.strip(), "%d.%m.%Y %H:%M")
     except ValueError:
         await message.answer(
-            "❌ Неверный формат. Пришлите так: <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>\nПример: <code>25.08.2026 20:30</code>"
+            "❌ Неверный формат. Пришлите так: <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>\nПример: <code>25.12.2026 20:30</code>"
         )
         return
     match_time_msk = naive_dt.replace(tzinfo=MSK)
@@ -2193,7 +2201,7 @@ async def process_match_datetime(message: Message, state: FSMContext):
         await state.update_data(resume_match=True)
         await state.set_state(AddServer.waiting_name)
         await message.answer(
-            "❄️ Сохранённых серверов пока нет — добавьте сервер:\n\n1️⃣ Пришлите <b>название</b> сервера:"
+            "🧊 Сохранённых серверов пока нет — добавьте сервер:\n\n1️⃣ Пришлите <b>название</b> сервера:"
         )
         return
     await state.set_state(AddMatch.waiting_server)
@@ -2233,9 +2241,9 @@ async def cb_pick_server(call: CallbackQuery, state: FSMContext):
     local_time = match["match_time"].astimezone(MSK)
     text = (
         "✅ <b>Матч успешно создан!</b>\n\n"
-        f"🎁 <b>{esc(match['team_home_name'])}</b> — <b>{esc(match['team_away_name'])}</b>\n"
+        f"🆚 <b>{esc(match['team_home_name'])}</b> — <b>{esc(match['team_away_name'])}</b>\n"
         f"🕒 {local_time.strftime('%d.%m.%Y %H:%M')} МСК\n"
-        f"❄️ {esc(match['server_name'])}\n\n"
+        f"🧊 {esc(match['server_name'])}\n\n"
         "Напоминание и раскатка отправятся автоматически 🔔"
     )
     await call.message.edit_text(text, reply_markup=admin_main_menu())
@@ -2245,11 +2253,11 @@ async def cb_pick_server(call: CallbackQuery, state: FSMContext):
 async def cb_list_matches(call: CallbackQuery):
     matches = await get_upcoming_matches()
     if not matches:
-        await call.message.edit_text("❄️ Ближайших матчей нет.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🗓 Ближайших матчей нет.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
     await call.message.edit_text(
-        "❄️ <b>Ближайшие матчи</b> (МСК):",
+        "🗓 <b>Ближайшие матчи</b> (МСК):",
         reply_markup=matches_list_kb(matches),
     )
     await call.answer()
@@ -2264,9 +2272,9 @@ async def cb_match_card(call: CallbackQuery):
         return
     local_time = m["match_time"].astimezone(MSK)
     text = (
-        f"🎁 <b>{esc(m['team_home_name'])} — {esc(m['team_away_name'])}</b>\n"
+        f"🆚 <b>{esc(m['team_home_name'])} — {esc(m['team_away_name'])}</b>\n"
         f"🕒 {local_time.strftime('%d.%m.%Y %H:%M')} МСК\n\n"
-        f"❄️ {esc(m['server_name'])}\n"
+        f"🧊 {esc(m['server_name'])}\n"
         f"🌐 IP: <code>{esc(m['server_ip'])}</code>\n"
         f"🔌 Port: <code>{esc(m['server_port'])}</code>\n"
         f"🔑 Password: <code>{esc(m['server_password'])}</code>\n\n"
@@ -2284,16 +2292,16 @@ async def cb_delete_match(call: CallbackQuery):
     await call.answer("🗑 Матч удалён", show_alert=True)
     matches = await get_upcoming_matches()
     if not matches:
-        await call.message.edit_text("❄️ Ближайших матчей нет.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🗓 Ближайших матчей нет.", reply_markup=back_to_menu_kb())
         return
-    await call.message.edit_text("❄️ <b>Ближайшие матчи:</b>", reply_markup=matches_list_kb(matches))
+    await call.message.edit_text("🗓 <b>Ближайшие матчи:</b>", reply_markup=matches_list_kb(matches))
 
 
 @panel_router.callback_query(F.data == "adm:add_channel")
 async def cb_add_channel(call: CallbackQuery, state: FSMContext):
     await state.set_state(AddChannel.waiting_id)
     await call.message.edit_text(
-        "🔔 <b>Привязка канала</b>\n\n1️⃣ Пришлите <b>ID канала</b>:",
+        "📡 <b>Привязка канала</b>\n\n1️⃣ Пришлите <b>ID канала</b> (например, -1001234567890):",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -2360,15 +2368,15 @@ async def cb_channel_done(call: CallbackQuery, state: FSMContext):
 async def cb_list_channels(call: CallbackQuery):
     channels = await get_channels()
     if not channels:
-        await call.message.edit_text("🔔 Пока нет привязанных каналов.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("🔗 Пока нет привязанных каналов.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
     lines = []
     for ch in channels:
         linked = await get_linked_chats(ch["channel_id"])
         names = ", ".join(esc(c["name"]) for c in linked) or "—"
-        lines.append(f"🔔 <b>{esc(ch['title'])}</b> (<code>{ch['channel_id']}</code>)\n   ↳ чаты: {names}")
-    await call.message.edit_text("🔔 <b>Каналы:</b>\n\n" + "\n\n".join(lines), reply_markup=back_to_menu_kb())
+        lines.append(f"📡 <b>{esc(ch['title'])}</b> (<code>{ch['channel_id']}</code>)\n   ↳ чаты: {names}")
+    await call.message.edit_text("🔗 <b>Каналы:</b>\n\n" + "\n\n".join(lines), reply_markup=back_to_menu_kb())
     await call.answer()
 
 
@@ -2376,7 +2384,7 @@ async def cb_list_channels(call: CallbackQuery):
 async def cb_ban_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(BanPlayer.waiting_target)
     await call.message.edit_text(
-        "❄️ <b>Бан игрока</b>\n\n1️⃣ Пришлите TG ID или @username игрока:",
+        "🚫 <b>Бан игрока</b>\n\n1️⃣ Пришлите TG ID или @username игрока:",
         reply_markup=back_to_menu_kb(),
     )
     await call.answer()
@@ -2441,8 +2449,8 @@ async def process_ban_duration(call: CallbackQuery, state: FSMContext, bot: Bot)
     dur_text = "навсегда" if until is None else until.astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
 
     ban_notice = (
-        f"❄️ <b>Вы были забанены!</b>\n━━━━━━━━━━━━━━━━━━━\n\n"
-        f"⛄ <b>Лига:</b> {league}\n"
+        f"🚫 <b>Вы были забанены!</b>\n❄️━━━━━━━━━━━━━━❄️\n\n"
+        f"🧣 <b>Лига:</b> {league}\n"
         f"✏️ <b>Причина:</b> {esc(reason)}\n"
         f"⏱ <b>Срок бана:</b> {dur_text}\n\n"
         f"<i>При возникновении вопросов обратитесь к администрации.</i>"
@@ -2466,14 +2474,14 @@ async def process_ban_duration(call: CallbackQuery, state: FSMContext, bot: Bot)
 async def cb_list_bans(call: CallbackQuery):
     bans = await get_active_bans()
     if not bans:
-        await call.message.edit_text("❄️ Активных банов нет.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("📋 Активных банов нет.", reply_markup=back_to_menu_kb())
         await call.answer()
         return
     lines = []
     for b in bans:
         until = "навсегда" if not b["until"] else b["until"].astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
-        lines.append(f"❄️ #{b['id']} | ID: <code>{b['tg_id']}</code> [{b['league']}] — {esc(b['reason'])} (до {until})")
-    await call.message.edit_text("❄️ <b>Активные баны:</b>\n\n" + "\n".join(lines), reply_markup=bans_list_kb(bans))
+        lines.append(f"🚫 #{b['id']} | ID: <code>{b['tg_id']}</code> [{b['league']}] — {esc(b['reason'])} (до {until})")
+    await call.message.edit_text("📋 <b>Активные баны:</b>\n\n" + "\n".join(lines), reply_markup=bans_list_kb(bans))
     await call.answer()
 
 
@@ -2481,34 +2489,37 @@ async def cb_list_bans(call: CallbackQuery):
 async def cb_unban(call: CallbackQuery):
     ban_id = int(call.data.split(":")[2])
     await unban_player_db(ban_id)
-    await call.answer("✅ Игрок разбанен", show_alert=True)
+    await call.answer("✅ Игрок разбанен (обновится в течение ~30 секунд)", show_alert=True)
     bans = await get_active_bans()
     if not bans:
-        await call.message.edit_text("❄️ Активных банов нет.", reply_markup=back_to_menu_kb())
+        await call.message.edit_text("📋 Активных банов нет.", reply_markup=back_to_menu_kb())
         return
-    await call.message.edit_text("❄️ <b>Активные баны:</b>", reply_markup=bans_list_kb(bans))
+    await call.message.edit_text("📋 <b>Активные баны:</b>", reply_markup=bans_list_kb(bans))
 
 
 # =========================================================
-#           СИНХРОНИЗАЦИЯ СОСТАВОВ
+#           СИНХРОНИЗАЦИЯ СОСТАВОВ И ЛС БОТА
 # =========================================================
 
 async def sync_player_chats_and_team(bot: Bot, tg_id: int, notify: bool = True):
+    """Синхронизирует список чатов игрока и пересчитывает его команду."""
     chats = await get_chats()
     for chat in chats:
         try:
             member = await bot.get_chat_member(chat["chat_id"], tg_id)
-            if member.status in ("member", "administrator", "creator"):
+            if in_chat(member):
                 await add_player_chat(tg_id, chat["chat_id"])
             else:
                 await remove_player_chat(tg_id, chat["chat_id"])
         except Exception as e:
+            # Не смогли проверить — не трогаем запись
             logging.debug(f"Не удалось проверить членство {tg_id} в {chat['chat_id']}: {e}")
     await recompute_player_team(bot, tg_id, notify=notify)
 
 
 @dm_router.message(CommandStart())
-async def dm_start(message: Message, bot: Bot):
+async def dm_start(message: Message, bot: Bot, state: FSMContext):
+    await state.clear()
     tg_id = message.from_user.id
     await upsert_player_basic(tg_id, message.from_user.username, message.from_user.full_name)
 
@@ -2516,8 +2527,8 @@ async def dm_start(message: Message, bot: Bot):
     if active_ban:
         until = "навсегда" if not active_ban["until"] else active_ban["until"].astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
         ban_text = (
-            f"❄️ <b>У вас активный бан в лиге!</b>\n━━━━━━━━━━━━━━━━━━━\n\n"
-            f"⛄ <b>Лига:</b> {active_ban['league']}\n"
+            f"🚫 <b>У вас активный бан в лиге!</b>\n❄️━━━━━━━━━━━━━━❄️\n\n"
+            f"🧣 <b>Лига:</b> {active_ban['league']}\n"
             f"✏️ <b>Причина:</b> {esc(active_ban['reason'])}\n"
             f"⏱ <b>Срок бана:</b> {until}\n\n"
             f"<i>Вы не можете пользоваться возможностями бота, пока действует бан.</i>"
@@ -2532,7 +2543,7 @@ async def dm_start(message: Message, bot: Bot):
     await message.answer(text, reply_markup=profile_menu_kb(player, active_rec))
 
 
-# ---------- ЗАЯВКА КАПИТАНА ----------
+# ---------- ПОДАЧА И УПРАВЛЕНИЕ ЗАЯВКОЙ КАПИТАНА ----------
 
 async def show_user_captain_application(target, app):
     user_tag = f"@{esc(app['username'])}" if app["username"] else "—"
@@ -2540,12 +2551,12 @@ async def show_user_captain_application(target, app):
 
     text = (
         f"📋 <b>Ваша заявка на капитана ({esc(app['season'])} сезон):</b>\n"
-        "━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤 <b>Игрок (TG):</b> {esc(app['full_name'])} ({user_tag})\n\n"
-        f"🏷 <b>Ваш Nickname:</b> {esc(app['nickname'])}\n"
-        f"⛄ <b>Ваши часы:</b> {esc(app['hours'])}\n"
-        f"❄️ <b>Ваш Опыт:</b> {esc(app['experience'])}\n"
-        f"⛸️ <b>Ваша команда:</b> {esc(app['team_name'])}\n\n"
+        "❄️━━━━━━━━━━━━━━❄️\n\n"
+        f"🧤 <b>Игрок (TG):</b> {esc(app['full_name'])} ({user_tag})\n\n"
+        f"🎿 <b>Ваш Nickname:</b> {esc(app['nickname'])}\n"
+        f"⏳ <b>Ваши часы:</b> {esc(app['hours'])}\n"
+        f"📜 <b>Ваш Опыт:</b> {esc(app['experience'])}\n"
+        f"🧣 <b>Ваша команда:</b> {esc(app['team_name'])}\n\n"
         f"🕒 <b>Подана:</b> {created}\n\n"
         "<i>Вы можете отредактировать или удалить свою заявку ниже.</i>"
     )
@@ -2557,23 +2568,20 @@ async def show_user_captain_application(target, app):
 
 @dm_router.callback_query(F.data == "cap_apply:start")
 async def cb_cap_apply_start(call: CallbackQuery, state: FSMContext):
-    tg_id = call.from_user.id
-    app = await get_captain_application(tg_id)
-    if app:
+    app = await get_captain_application(call.from_user.id)
+    rec = await get_active_recruitment()
+    if app and (not rec or app["season"] == rec["season"]):
         await show_user_captain_application(call, app)
         await call.answer()
         return
-
-    rec = await get_active_recruitment()
     if not rec:
         await call.answer("🔒 Набор капитанов закрыт.", show_alert=True)
         return
 
-    season = rec["season"]
-    await state.update_data(cap_season=season)
+    await state.update_data(cap_season=rec["season"])
     await state.set_state(ApplyCaptain.waiting_nickname)
     await call.message.answer(
-        f"🎄 <b>Подача заявки на капитана ({esc(season)} сезон)</b>\n\n"
+        f"🖋 <b>Подача заявки на капитана ({esc(rec['season'])} сезон)</b>\n\n"
         "1️⃣ Введите ваш <b>Nickname</b>:"
     )
     await call.answer()
@@ -2584,7 +2592,9 @@ async def process_app_nickname(message: Message, state: FSMContext):
     nickname = message.text.strip()
     await state.update_data(cap_nickname=nickname)
     await state.set_state(ApplyCaptain.waiting_hours)
-    await message.answer("2️⃣ Укажите <b>Ваши часы</b>:")
+    await message.answer(
+        "2️⃣ Укажите <b>Ваши часы</b>:"
+    )
 
 
 @dm_router.message(ApplyCaptain.waiting_hours)
@@ -2592,7 +2602,9 @@ async def process_app_hours(message: Message, state: FSMContext):
     hours = message.text.strip()
     await state.update_data(cap_hours=hours)
     await state.set_state(ApplyCaptain.waiting_experience)
-    await message.answer("3️⃣ Опишите <b>Ваш Опыт</b>:")
+    await message.answer(
+        "3️⃣ Опишите <b>Ваш Опыт</b>:"
+    )
 
 
 @dm_router.message(ApplyCaptain.waiting_experience)
@@ -2600,7 +2612,9 @@ async def process_app_experience(message: Message, state: FSMContext):
     experience = message.text.strip()
     await state.update_data(cap_experience=experience)
     await state.set_state(ApplyCaptain.waiting_team_name)
-    await message.answer("4️⃣ Укажите <b>Вашу команду</b>:")
+    await message.answer(
+        "4️⃣ Укажите <b>Вашу команду</b>:"
+    )
 
 
 @dm_router.message(ApplyCaptain.waiting_team_name)
@@ -2614,14 +2628,15 @@ async def process_app_team_name(message: Message, state: FSMContext):
 
     await state.clear()
 
-    tg_id = message.from_user.id
-    username = message.from_user.username
-    full_name = message.from_user.full_name
+    rec = await get_active_recruitment()
+    if not rec or rec["season"] != season:
+        await message.answer("🔒 Пока вы заполняли заявку, набор закрылся.")
+        return
 
     app = await save_captain_application(
-        tg_id=tg_id,
-        username=username,
-        full_name=full_name,
+        tg_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
         season=season,
         nickname=nickname,
         hours=hours,
@@ -2635,14 +2650,15 @@ async def process_app_team_name(message: Message, state: FSMContext):
 
 @dm_router.callback_query(F.data == "cap_apply:edit")
 async def cb_cap_apply_edit(call: CallbackQuery, state: FSMContext):
-    tg_id = call.from_user.id
-    app = await get_captain_application(tg_id)
-    season = app["season"] if app else "RPL"
+    rec = await get_active_recruitment()
+    if not rec:
+        await call.answer("🔒 Набор закрыт, редактировать нельзя.", show_alert=True)
+        return
 
-    await state.update_data(cap_season=season)
+    await state.update_data(cap_season=rec["season"])
     await state.set_state(ApplyCaptain.waiting_nickname)
     await call.message.edit_text(
-        f"✏️ <b>Редактирование заявки ({esc(season)} сезон)</b>\n\n"
+        f"✏️ <b>Редактирование заявки на капитана ({esc(rec['season'])} сезон)</b>\n\n"
         "1️⃣ Введите ваш <b>Nickname</b>:"
     )
     await call.answer()
@@ -2651,21 +2667,20 @@ async def cb_cap_apply_edit(call: CallbackQuery, state: FSMContext):
 @dm_router.callback_query(F.data == "cap_apply:delete_confirm")
 async def cb_cap_apply_delete_confirm(call: CallbackQuery):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🔥 Да, удалить заявку", callback_data="cap_apply:delete_execute")
+    kb.button(text="🌨 Да, удалить заявку", callback_data="cap_apply:delete_execute")
     kb.button(text="❌ Отмена", callback_data="profile:menu")
     kb.adjust(1)
     await call.message.edit_text(
-        "⚠️ <b>Вы уверены, что хотите удалить свою заявку?</b>",
+        "⚠️ <b>Вы уверены, что хотите удалить свою заявку на капитана?</b>",
         reply_markup=kb.as_markup(),
     )
     await call.answer()
 
 
 @dm_router.callback_query(F.data == "cap_apply:delete_execute")
-async def cb_cap_apply_delete_execute(call: CallbackQuery, bot: Bot):
+async def cb_cap_apply_delete_execute(call: CallbackQuery):
     await delete_captain_application(call.from_user.id)
-    await call.answer("🗑 Ваша заявка удалена!", show_alert=True)
-    await dm_start(call.message, bot)
+    await cb_profile_menu(call)
 
 
 @dm_router.message(Command("myhistory"))
@@ -2677,7 +2692,7 @@ async def cmd_myhistory(message: Message):
 async def show_user_history(target_message_or_call, tg_id: int):
     history = await get_player_history(tg_id)
     if not history:
-        text = "❄️ <b>Ваша история команд пуста.</b>\n Вы ещё не состояли ни в одной команде."
+        text = "📜 <b>Ваша история команд пуста.</b>\n Вы ещё не состояли ни в одной команде."
     else:
         lines = []
         for h in history:
@@ -2688,12 +2703,12 @@ async def show_user_history(target_message_or_call, tg_id: int):
             else:
                 period = f"{j_date} — по н.в."
 
-            lines.append(f"⛸️ <b>{esc(h['team_name'])}</b> [{h['league']}] ({period})")
+            lines.append(f"🧣 <b>{esc(h['team_name'])}</b> [{h['league']}] ({period})")
 
-        text = "❄️ <b>Ваша история выступлений в командах:</b>\n━━━━━━━━━━━━━━━━━━━\n\n" + "\n".join(lines)
+        text = "📜 <b>Ваша история выступлений в командах:</b>\n❄️━━━━━━━━━━━━━━❄️\n\n" + "\n".join(lines)
 
     kb = InlineKeyboardBuilder()
-    kb.button(text="🏠 В профиль", callback_data="profile:menu")
+    kb.button(text="🛖 В профиль", callback_data="profile:menu")
 
     if isinstance(target_message_or_call, Message):
         await target_message_or_call.answer(text, reply_markup=kb.as_markup())
@@ -2728,11 +2743,11 @@ async def cb_prompt_steamid(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(SetProfile.waiting_steamid)
     await call.message.answer(
-        "🎁 <b>Привязка SteamID</b>\n\n"
-        "Отправьте ваш <b>SteamID</b> (например: <code>76561198000000000</code>).\n\n"
+        "🛷 <b>Привязка SteamID</b>\n\n"
+        "Отправьте ваш <b>SteamID</b> (например: <code>76561198000000000</code> или кастомный никнейм).\n\n"
         "⚠️ <b>ВНИМАНИЕ:</b>\n"
         "1. Отправлять нужно <b>ТОЛЬКО SteamID</b>, а не ссылку на профиль steam!\n"
-        "2. Привязать SteamID можно <b>ТОЛЬКО 1 РАЗ</b>!"
+        "2. Привязать SteamID можно <b>ТОЛЬКО 1 РАЗ</b>! Будьте внимательны."
     )
     await call.answer()
 
@@ -2745,7 +2760,7 @@ async def process_set_steamid(message: Message, state: FSMContext, bot: Bot):
     if player and player["steam_id"]:
         await state.clear()
         active_rec = await get_active_recruitment()
-        await message.answer("❌ SteamID уже привязан и не подлежит изменению.", reply_markup=profile_menu_kb(player, active_rec))
+        await message.answer("❌ SteamID уже привязан к вашему аккаунту и не подлежит изменению.", reply_markup=profile_menu_kb(player, active_rec))
         return
 
     steam_id = message.text.strip()
@@ -2753,14 +2768,15 @@ async def process_set_steamid(message: Message, state: FSMContext, bot: Bot):
     if not is_valid_steam_id(steam_id):
         await message.answer(
             "❌ <b>Некорректный формат SteamID!</b>\n\n"
-            "Не отправляйте ссылку. Пришлите только сам <b>SteamID</b> (например: <code>76561198000000000</code>):\n\n"
+            "Не отправляйте ссылку на профиль Steam (например, <code>https://steamcommunity.com/...</code>).\n"
+            "Пришлите только сам <b>SteamID</b> (например: <code>76561198000000000</code>) или кастомный идентификатор:\n\n"
             "Попробуйте ещё раз:"
         )
         return
 
     existing = await get_player_by_steam_id(steam_id)
     if existing and existing["tg_id"] != tg_id:
-        await message.answer("❌ Этот SteamID уже занят другим игроком!")
+        await message.answer("❌ Этот SteamID уже занят другим игроком! Укажите ваш личный SteamID:")
         return
 
     await set_player_steam(tg_id, steam_id)
@@ -2771,7 +2787,7 @@ async def process_set_steamid(message: Message, state: FSMContext, bot: Bot):
     player = await get_player(tg_id)
     active_rec = await get_active_recruitment()
     text = await build_profile_text(player)
-    await message.answer("✅ <b>SteamID успешно привязан!</b>\n\n" + text, reply_markup=profile_menu_kb(player, active_rec))
+    await message.answer("✅ <b>SteamID успешно привязан!</b> VPS подхватит обновление в течение ~30 секунд.\n\n" + text, reply_markup=profile_menu_kb(player, active_rec))
 
 
 @dm_router.callback_query(F.data == "profile:nickname")
@@ -2780,7 +2796,7 @@ async def cb_prompt_nickname(call: CallbackQuery, state: FSMContext):
     await call.message.answer(
         "✏️ <b>Укажите ваш Ник и Игровой номер</b>\n\n"
         "Формат строго: <code>Nick #Number</code>\n"
-        "Пример: <code>Ovechkin #8</code>"
+        "Пример: <code>Ovechkin #8</code> или <code>McDavid #97</code>"
     )
     await call.answer()
 
@@ -2793,7 +2809,7 @@ async def process_set_nickname(message: Message, state: FSMContext, bot: Bot):
         await message.answer(
             "❌ <b>Неверный формат никнейма!</b>\n\n"
             "Необходимо ввести ник и номер через решётку (#).\n"
-            "Пример: <code>Ovechkin #8</code>\n\n"
+            "Пример: <code>Ovechkin #8</code> или <code>Crosby #87</code>\n\n"
             "Попробуйте ещё раз:"
         )
         return
@@ -2825,11 +2841,11 @@ async def build_roster_text(bot: Bot, chat) -> str:
             is_cap = await is_player_captain(bot, p["tg_id"], league)
             cap_tag = " 👑 <b>(Капитан)</b>" if is_cap else ""
 
-            lines.append(f"• <b>{name}</b>{cap_tag} | TG: {user_tag} (SteamID: <code>{steam}</code>)")
+            lines.append(f"• <b>{name}</b>{cap_tag} | Telegram: {user_tag} (SteamID: <code>{steam}</code>)")
         body = "\n".join(lines)
     else:
         body = "<i>В составе пока нет зарегистрированных игроков</i>"
-    return f"{logo}<b>Состав команды {esc(chat['name'])} [{league}]:</b>\n━━━━━━━━━━━━━━━━━━━\n\n{body}"
+    return f"{logo}<b>Состав команды {esc(chat['name'])} [{league}]:</b>\n❄️━━━━━━━━━━━━━━❄️\n\n{body}"
 
 
 @dm_router.callback_query(F.data == "profile:teams")
@@ -2838,7 +2854,7 @@ async def cb_show_teams(call: CallbackQuery):
     if not chats:
         await call.answer("Команд пока нет.", show_alert=True)
         return
-    await call.message.edit_text("⛸️ <b>Выберите команду:</b>", reply_markup=teams_list_kb(chats))
+    await call.message.edit_text("🏒 <b>Выберите команду:</b>", reply_markup=teams_list_kb(chats))
     await call.answer()
 
 
@@ -2850,7 +2866,12 @@ async def cb_view_team(call: CallbackQuery, bot: Bot):
         await call.answer("Команда не найдена.", show_alert=True)
         return
     text = await build_roster_text(bot, chat)
-    await call.message.edit_text(text, reply_markup=team_roster_kb())
+    markup = team_roster_kb()
+    if call.message.chat.type != "private":
+        kb = InlineKeyboardBuilder()
+        kb.button(text="⬅️ Назад", callback_data=f"lineup_league:{chat['league']}")
+        markup = kb.as_markup()
+    await call.message.edit_text(text, reply_markup=markup)
     await call.answer()
 
 
@@ -2860,7 +2881,7 @@ async def cmd_teams(message: Message):
     if not chats:
         await message.answer("Команд пока нет.")
         return
-    await message.answer("⛸️ <b>Выберите команду:</b>", reply_markup=teams_list_kb(chats))
+    await message.answer("🏒 <b>Выберите команду:</b>", reply_markup=teams_list_kb(chats))
 
 
 @dm_router.callback_query(F.data.startswith("chooseteam:"))
@@ -2890,7 +2911,7 @@ async def cb_choose_team(call: CallbackQuery, bot: Bot):
             await bot.ban_chat_member(chat_id, tg_id)
             await bot.unban_chat_member(chat_id, tg_id)
         except Exception as e:
-            logging.warning(f"Не удалось исключить игрока {tg_id} из чата {chat_id}: {e}")
+            logging.warning(f"Не удалось исключить игрока {tg_id} излишнего чата {chat_id}: {e}")
 
     await set_player_team(tg_id, chosen_chat_id)
     chat_info = await get_chat(chosen_chat_id)
@@ -2900,7 +2921,7 @@ async def cb_choose_team(call: CallbackQuery, bot: Bot):
 
 
 # =========================================================
-#      КОМАНДНЫЕ ЧАТЫ: ПРОВЕРКИ
+#      КОМАНДНЫЕ ЧАТЫ: ПРОВЕРКИ И ГЕЙТ СООБЩЕНИЙ
 # =========================================================
 
 async def send_and_autodelete(bot: Bot, chat_id: int, text: str, delay: int = WARNING_AUTODELETE_SECONDS):
@@ -2917,7 +2938,7 @@ async def send_and_autodelete(bot: Bot, chat_id: int, text: str, delay: int = WA
         except Exception:
             pass
 
-    asyncio.create_task(_delete_later())
+    spawn(_delete_later())
 
 
 async def is_chat_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
@@ -2945,9 +2966,9 @@ async def cmd_checkplayers(message: Message, bot: Bot):
         )
         return
 
-    status_msg = await message.answer("🔄 Запущена ручная проверка составов...")
+    status_msg = await message.answer("🔄 Запущена ручная проверка составов (с обновлением username)...")
     await sync_all_rosters(bot, refresh_usernames=True)
-    await status_msg.edit_text("✅ <b>Проверка составов завершена!</b>")
+    await status_msg.edit_text("✅ <b>Проверка составов всех команд успешно завершена!</b>")
 
 
 @team_chat_router.message()
@@ -2975,7 +2996,7 @@ async def team_chat_gate(message: Message, bot: Bot):
         until = "навсегда" if not ban["until"] else ban["until"].astimezone(MSK).strftime("%d.%m.%Y %H:%M МСК")
         await send_and_autodelete(
             bot, message.chat.id,
-            f"❄️ {full_name}, вы забанены в лиге {ban['league']}.\nПричина: {esc(ban['reason'])}\nСрок: {until}",
+            f"🚫 {full_name}, вы забанены в лиге {ban['league']}.\nПричина: {esc(ban['reason'])}\nСрок: {until}",
         )
         return
 
@@ -2984,6 +3005,7 @@ async def team_chat_gate(message: Message, bot: Bot):
         await upsert_player_basic(tg_id, message.from_user.username, message.from_user.full_name)
         player = await get_player(tg_id)
     elif player["username"] != message.from_user.username or player["first_name"] != message.from_user.full_name:
+        # Игрок сменил @username или имя — обновляем в БД
         await upsert_player_basic(tg_id, message.from_user.username, message.from_user.full_name)
         logging.info(f"🔄 Обновлён профиль {tg_id}: @{message.from_user.username}")
 
@@ -2994,7 +3016,7 @@ async def team_chat_gate(message: Message, bot: Bot):
             pass
         await send_and_autodelete(
             bot, message.chat.id,
-            f"⚠️ {full_name}, вы не привязали SteamID или Никнейм (#номер).\nПривяжите их в ЛС бота!",
+            f"⚠️ {full_name}, вы не привязали SteamID или Никнейм (#номер).\nПривяжите их в личных сообщениях бота!",
         )
         return
 
@@ -3013,6 +3035,14 @@ async def team_chat_gate(message: Message, bot: Bot):
 
 
 async def recompute_player_team(bot: Bot, tg_id: int, notify: bool = False):
+    """Пересчитывает team_chat_id игрока.
+
+    Логика:
+      - 0 чатов  → team_chat_id = None (Free Agent)
+      - 1 чат    → team_chat_id = этот чат
+      - 2+ чатов → если текущая команда среди них — оставляем её (не сбрасываем!),
+                   иначе — сбрасываем и (при notify=True) предлагаем выбрать.
+    """
     if await is_exception(tg_id):
         return
 
@@ -3031,6 +3061,7 @@ async def recompute_player_team(bot: Bot, tg_id: int, notify: bool = False):
             await set_player_team(tg_id, only_chat)
         return
 
+    # 2+ чатов
     if current_team not in chat_ids and current_team is not None:
         await set_player_team(tg_id, None)
 
@@ -3040,12 +3071,12 @@ async def recompute_player_team(bot: Bot, tg_id: int, notify: bool = False):
             chat_info = await get_chat(cid)
             name = chat_info["name"] if chat_info else str(cid)
             league = chat_info["league"] if chat_info else "RPL"
-            kb.button(text=f"⛸️ [{league}] {name}", callback_data=f"chooseteam:{cid}")
+            kb.button(text=f"🏒 [{league}] {name}", callback_data=f"chooseteam:{cid}")
         kb.adjust(1)
         try:
             await bot.send_message(
                 tg_id,
-                "⚠️ Вы состоите сразу в нескольких командных чатах.\n"
+                "⚠️ Вы состоите сразу в нескольких командных чатах RPL/FPHL.\n"
                 "Выберите вашу основную команду:",
                 reply_markup=kb.as_markup(),
             )
@@ -3063,9 +3094,8 @@ async def on_team_chat_member_update(update: ChatMemberUpdated, bot: Bot):
     if user.is_bot:
         return
 
-    active_statuses = {"member", "administrator", "creator"}
-    was_member = update.old_chat_member.status in active_statuses
-    is_member = update.new_chat_member.status in active_statuses
+    was_member = in_chat(update.old_chat_member)
+    is_member = in_chat(update.new_chat_member)
 
     if is_member and not was_member:
         await upsert_player_basic(user.id, user.username, user.full_name)
@@ -3077,21 +3107,26 @@ async def on_team_chat_member_update(update: ChatMemberUpdated, bot: Bot):
 
 
 # =========================================================
-#     ПЛАНОВАЯ ПРОВЕРКА СОСТАВОВ
+#     ПЛАНОВАЯ ПРОВЕРКА СОСТАВОВ КАЖДЫЕ 4 ЧАСА + ОБНОВЛЕНИЕ USERNAME
 # =========================================================
 
 async def sync_all_rosters(bot: Bot, refresh_usernames: bool = False):
+    """
+    Полная проверка всех игроков во всех командных чатах.
+    Если refresh_usernames=True — также обновляет username/first_name из Telegram.
+    """
     known_players = await get_all_known_player_ids()
     chats = await get_chats()
     if not chats or not known_players:
         return
 
-    players_map: dict[int, asyncpg.Record] = {}
+    # Кэшируем игроков, чтобы не дёргать БД в цикле
+    players_map: dict = {}
     if refresh_usernames:
         for tg_id in known_players:
             p = await get_player(tg_id)
             if p:
-                players_map[tg_id] = p
+                players_map[tg_id] = dict(p)
 
     updated_usernames = 0
 
@@ -3102,8 +3137,9 @@ async def sync_all_rosters(bot: Bot, refresh_usernames: bool = False):
         for tg_id in known_players:
             try:
                 member = await bot.get_chat_member(chat_id, tg_id)
-                is_in_chat = member.status in ("member", "administrator", "creator")
+                is_in_chat = in_chat(member)
             except Exception as e:
+                # Не смогли проверить — не трогаем игрока
                 logging.debug(f"Не удалось проверить {tg_id} в чате {chat_id}: {e}")
                 continue
 
@@ -3120,171 +3156,284 @@ async def sync_all_rosters(bot: Bot, refresh_usernames: bool = False):
                     new_first_name = member.user.full_name
                     if p and (p["username"] != new_username or p["first_name"] != new_first_name):
                         await upsert_player_basic(tg_id, new_username, new_first_name)
-                        players_map[tg_id] = dict(p)
-                        players_map[tg_id]["username"] = new_username
-                        players_map[tg_id]["first_name"] = new_first_name
+                        # локально обновим кэш чтобы не апдейтить в след. чате
+                        p["username"] = new_username
+                        p["first_name"] = new_first_name
                         updated_usernames += 1
             else:
                 if is_linked:
                     await remove_player_chat(tg_id, chat_id)
                     await recompute_player_team(bot, tg_id, notify=False)
 
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
 
     if refresh_usernames and updated_usernames > 0:
         logging.info(f"🔄 Обновлено username у {updated_usernames} игроков")
 
 
 async def scheduled_roster_sync_loop(bot: Bot):
+    """
+    Запускает полную проверку составов + обновление username каждый раз
+    в 00:00, 04:00, 08:00, 12:00, 16:00, 20:00 МСК.
+    """
     while True:
         now = datetime.now(MSK)
+        # Ищем следующий час, кратный 4
         next_hour = ((now.hour // 4) + 1) * 4
         target = now.replace(minute=0, second=0, microsecond=0)
         if next_hour >= 24:
-            target = (target + timedelta(days=1)).replace(hour=0)
+            target = (target + timedelta(days=1)).replace(hour=next_hour - 24)
         else:
             target = target.replace(hour=next_hour)
 
-        wait_seconds = max(60, (target - now).total_seconds())
-        logging.info(f"⏰ Следующая проверка составов: {target.strftime('%d.%m %H:%M')} МСК")
-        await asyncio.sleep(wait_seconds)
+        seconds_until = (target - now).total_seconds()
+        logging.info(f"⏳ Следующая плановая проверка составов: {target.strftime('%d.%m.%Y %H:%M МСК')} (через {int(seconds_until)} сек)")
+
+        await asyncio.sleep(seconds_until)
 
         try:
+            logging.info("🔄 Запущена плановая проверка составов + обновление username...")
             await sync_all_rosters(bot, refresh_usernames=True)
+            logging.info("✅ Плановая проверка составов завершена")
         except Exception as e:
-            logging.error(f"❌ Ошибка scheduled_roster_sync_loop: {e}")
+            logging.error(f"⚠️ Ошибка плановой проверки составов: {e}")
+
+        # Пауза 60 сек, чтобы не запуститься дважды в ту же минуту
+        await asyncio.sleep(60)
 
 
 # =========================================================
-#     УВЕДОМЛЕНИЯ О МАТЧАХ
-# =========================================================
-
-async def send_match_notification(bot: Bot, match, minutes_before: int):
-    team_home = match["team_home_name"]
-    team_away = match["team_away_name"]
-
-    if minutes_before == REMIND_BEFORE_1:
-        text = reminder_45_text(team_home, team_away)
-        try:
-            await bot.send_message(match["team_home_chat_id"], text)
-        except Exception as e:
-            logging.warning(f"⚠️ Напоминание 45мин хозяевам: {e}")
-        try:
-            await bot.send_message(match["team_away_chat_id"], text)
-        except Exception as e:
-            logging.warning(f"⚠️ Напоминание 45мин гостям: {e}")
-    elif minutes_before == REMIND_BEFORE_2:
-        home_text = raskatka_text(
-            match["server_name"], match["server_ip"], match["server_port"],
-            match["server_password"], team_home, team_away, "Красные (ред)"
-        )
-        away_text = raskatka_text(
-            match["server_name"], match["server_ip"], match["server_port"],
-            match["server_password"], team_home, team_away, "Синие (блу)"
-        )
-        try:
-            await bot.send_message(match["team_home_chat_id"], home_text)
-        except Exception as e:
-            logging.warning(f"⚠️ Раскатка хозяевам: {e}")
-        try:
-            await bot.send_message(match["team_away_chat_id"], away_text)
-        except Exception as e:
-            logging.warning(f"⚠️ Раскатка гостям: {e}")
-
-
-async def match_notifications_loop(bot: Bot):
-    while True:
-        try:
-            matches_45 = await get_matches_due_for(REMIND_BEFORE_1, "notified_45")
-            for m in matches_45:
-                await send_match_notification(bot, m, REMIND_BEFORE_1)
-                await mark_notified(m["id"], "notified_45")
-
-            matches_15 = await get_matches_due_for(REMIND_BEFORE_2, "notified_15")
-            for m in matches_15:
-                await send_match_notification(bot, m, REMIND_BEFORE_2)
-                await mark_notified(m["id"], "notified_15")
-        except Exception as e:
-            logging.error(f"❌ Ошибка match_notifications_loop: {e}")
-        await asyncio.sleep(SCHEDULER_INTERVAL)
-
-
-# =========================================================
-#     НАПОМИНАНИЕ О STEAMID
+#            НАПОМИНАНИЕ STEAMID В ЛС КАЖДЫЕ 3 ЧАСА
 # =========================================================
 
 async def steam_reminder_loop(bot: Bot):
-    await asyncio.sleep(60)  # дать боту стартовать
     while True:
         try:
-            unlinked = await get_unlinked_steam_in_teams()
-            for p in unlinked:
+            unlinked_players = await get_unlinked_steam_in_teams()
+            for p in unlinked_players:
+                tg_id = p["tg_id"]
+                team_name = p["team_name"]
+                kb = InlineKeyboardBuilder()
+                kb.button(text="🔗 Привязать SteamID", callback_data="profile:steamid")
+
+                text = (
+                    f"⚠️ <b>Напоминание о привязке SteamID!</b>\n\n"
+                    f"Вы состоите в команде <b>{esc(team_name)}</b>, но до сих пор не привязали ваш <b>SteamID</b>.\n"
+                    "Пожалуйста, нажмите кнопку ниже и укажите свой SteamID, чтобы играть в лигах без ограничений!"
+                )
                 try:
-                    kb = InlineKeyboardBuilder()
-                    kb.button(text="🎁 Привязать SteamID", callback_data="profile:steamid")
-                    await bot.send_message(
-                        p["tg_id"],
-                        f"🎄 <b>Напоминание!</b>\n\n"
-                        f"⛸️ Вы состоите в команде <b>{esc(p['team_name'])}</b>, но не привязали SteamID.\n"
-                        "Привяжите его, чтобы попасть в whitelist серверов!",
-                        reply_markup=kb.as_markup(),
-                    )
-                    await asyncio.sleep(0.05)
+                    await bot.send_message(tg_id, text, reply_markup=kb.as_markup())
                 except Exception as e:
-                    logging.debug(f"Не удалось отправить steam reminder {p['tg_id']}: {e}")
+                    logging.debug(f"Не удалось отправить напоминание SteamID игроку {tg_id}: {e}")
+                await asyncio.sleep(0.05)
         except Exception as e:
-            logging.error(f"❌ Ошибка steam_reminder_loop: {e}")
+            logging.warning(f"⚠️ Ошибка в рассылке напоминаний SteamID: {e}")
+
         await asyncio.sleep(STEAM_REMINDER_INTERVAL)
 
 
 # =========================================================
-#                       ЗАПУСК БОТА
+#            ЕЖЕДНЕВНЫЙ ОТЧЁТ (24 ЧАСА В 14:30 МСК)
+# =========================================================
+
+async def send_daily_steam_report(bot: Bot):
+    chats = await get_chats()
+    for chat in chats:
+        chat_id = chat["chat_id"]
+        roster = await get_team_roster(chat_id)
+
+        linked_players = []
+        unlinked_players = []
+
+        for p in roster:
+            name = esc(p["nickname"]) if p["nickname"] else esc(p["first_name"] or "Без имени")
+            user_tag = f" (@{esc(p['username'])})" if p["username"] else ""
+            if p["steam_id"]:
+                linked_players.append(f"• {name}{user_tag} (<code>{esc(p['steam_id'])}</code>)")
+            else:
+                unlinked_players.append(f"• {name}{user_tag}")
+
+        text = f"🌟 <b>Ежедневный отчёт по привязке SteamID [{chat['league']}]</b>\n❄️━━━━━━━━━━━━━━❄️\n\n"
+
+        text += "✅ <b>Игроки кто привязал steamid:</b>\n"
+        text += "\n".join(linked_players) if linked_players else "<i>Никто не привязал</i>"
+
+        text += "\n\n❌ <b>Игроки кто не привязал:</b>\n"
+        text += "\n".join(unlinked_players) if unlinked_players else "<i>Все игроки привязали! 🎉</i>"
+
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception as e:
+            logging.warning(f"⚠️ Ошибка отправки отчёта в чат {chat_id}: {e}")
+
+
+async def daily_report_loop(bot: Bot):
+    while True:
+        now = datetime.now(MSK)
+        target = now.replace(hour=14, minute=30, second=0, microsecond=0)
+        if now >= target:
+            target += timedelta(days=1)
+
+        seconds_until_target = (target - now).total_seconds()
+        logging.info(f"⏳ Следующий ежедневный отчёт по SteamID запланирован на {target.strftime('%d.%m.%Y %H:%M МСК')} (через {int(seconds_until_target)} сек)")
+
+        await asyncio.sleep(seconds_until_target)
+
+        try:
+            await send_daily_steam_report(bot)
+        except Exception as e:
+            logging.error(f"⚠️ Ошибка в таймере ежедневного отчёта: {e}")
+
+        await asyncio.sleep(60)
+
+
+# =========================================================
+#              ПЛАНИРОВЩИК НАПОМИНАНИЙ
+# =========================================================
+
+async def _send_safe(bot: Bot, chat_id: int, text: str):
+    try:
+        await bot.send_message(chat_id, text)
+    except Exception as e:
+        logging.warning(f"⚠️ Ошибка отправки в чат {chat_id}: {e}")
+
+
+async def check_reminders(bot: Bot):
+    due_45 = await get_matches_due_for(REMIND_BEFORE_1, "notified_45")
+    for m in due_45:
+        # матч создан впритык — напоминание "за 45 минут" уже неактуально
+        if m["match_time"] - datetime.now(timezone.utc) <= timedelta(minutes=REMIND_BEFORE_2):
+            await mark_notified(m["id"], "notified_45")
+            continue
+        text = reminder_45_text(m["team_home_name"], m["team_away_name"])
+        await _send_safe(bot, m["team_home_chat_id"], text)
+        await _send_safe(bot, m["team_away_chat_id"], text)
+        await mark_notified(m["id"], "notified_45")
+
+    due_15 = await get_matches_due_for(REMIND_BEFORE_2, "notified_15")
+    for m in due_15:
+        home_text = raskatka_text(
+            m["server_name"], m["server_ip"], m["server_port"], m["server_password"],
+            m["team_home_name"], m["team_away_name"], color="ред",
+        )
+        away_text = raskatka_text(
+            m["server_name"], m["server_ip"], m["server_port"], m["server_password"],
+            m["team_home_name"], m["team_away_name"], color="блу",
+        )
+        await _send_safe(bot, m["team_home_chat_id"], home_text)
+        await _send_safe(bot, m["team_away_chat_id"], away_text)
+        await mark_notified(m["id"], "notified_15")
+
+
+async def scheduler_loop(bot: Bot):
+    while True:
+        try:
+            await check_reminders(bot)
+        except Exception as e:
+            logging.warning(f"⚠️ Ошибка планировщика матчей: {e}")
+        await asyncio.sleep(SCHEDULER_INTERVAL)
+
+
+# =========================================================
+#         ПРОВЕРКА ПРАВ АДМИНИСТРАТОРА БОТА В ЧАТАХ
+# =========================================================
+
+async def check_bot_admin_rights(bot: Bot):
+    chats = await get_chats()
+    for chat in chats:
+        try:
+            member = await bot.get_chat_member(chat["chat_id"], bot.id)
+        except Exception as e:
+            logging.warning(f"⚠️ Ошибка проверки прав бота в чате {chat['chat_id']}: {e}")
+            continue
+        if member.status not in ("administrator", "creator"):
+            await _send_safe(
+                bot, chat["chat_id"],
+                "⚠️ У бота нет прав администратора в этом чате. Выдайте их для корректной работы!",
+            )
+
+
+async def admin_rights_check_loop(bot: Bot):
+    while True:
+        try:
+            await check_bot_admin_rights(bot)
+        except Exception as e:
+            logging.warning(f"⚠️ Ошибка проверки прав админа: {e}")
+        await asyncio.sleep(ADMIN_RIGHTS_CHECK_INTERVAL)
+
+
+async def whitelist_refresh_loop():
+    """Возвращает в whitelist игроков, у которых истёк временный бан."""
+    while True:
+        await asyncio.sleep(WHITELIST_REFRESH_INTERVAL)
+        await rebuild_whitelist_file()
+
+
+# =========================================================
+#                          MAIN
 # =========================================================
 
 async def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-    )
-
+    logging.basicConfig(level=logging.INFO)
     if not BOT_TOKEN:
-        logging.error("❌ BOT_TOKEN не задан в .env")
-        return
+        raise RuntimeError("❌ Не задан BOT_TOKEN!")
     if not DATABASE_URL:
-        logging.error("❌ DATABASE_URL не задан в .env")
-        return
-
-    await init_pool()
-    logging.info("✅ База данных инициализирована")
+        raise RuntimeError("❌ Не задан DATABASE_URL!")
+    if not ADMIN_LOGIN or not ADMIN_PASSWORD:
+        raise RuntimeError("❌ Задайте ADMIN_LOGIN и ADMIN_PASSWORD!")
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
 
+    dp.include_router(start_router)
     dp.include_router(auth_router)
     dp.include_router(panel_router)
-    dp.include_router(start_router)
-    dp.include_router(channel_router)
     dp.include_router(dm_router)
     dp.include_router(team_chat_router)
+    dp.include_router(channel_router)
 
-    @dp.error()
-    async def on_error(event: ErrorEvent):
-        logging.error(f"❌ Ошибка обработки: {event.exception}", exc_info=event.exception)
+    @dp.errors()
+    async def global_error_handler(event: ErrorEvent):
+        logging.exception("Необработанное исключение при обработке апдейта", exc_info=event.exception)
+        try:
+            update = event.update
+            if update.message:
+                await update.message.answer("⚠️ Произошла внутренняя ошибка. Попробуйте снова или используйте /adminkarpl")
+            elif update.callback_query:
+                await update.callback_query.message.answer("⚠️ Произошла ошибка. Попробуйте снова.")
+        except Exception:
+            pass
+        return True
 
-    asyncio.create_task(rebuild_whitelist_file())
-    asyncio.create_task(scheduled_roster_sync_loop(bot))
-    asyncio.create_task(match_notifications_loop(bot))
-    asyncio.create_task(steam_reminder_loop(bot))
+    await init_pool()
+    logging.info("✅ База данных подключена и готова к работе")
 
-    logging.info("🎄🎅 Бот запущен! ❄️")
-    try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        await bot.session.close()
+    # Однократная синхронизация whitelist при старте
+    if GITHUB_TOKEN and GIST_ID:
+        spawn(rebuild_whitelist_file())
+        logging.info("✅ Запущена фоновая синхронизация whitelist при старте бота")
+
+    spawn(scheduler_loop(bot))
+    logging.info("✅ Запущен планировщик напоминаний о матчах")
+
+    spawn(admin_rights_check_loop(bot))
+    logging.info("✅ Запущена регулярная проверка прав бота в чатах")
+
+    spawn(scheduled_roster_sync_loop(bot))
+    logging.info("✅ Запущен планировщик составов (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 МСК)")
+
+    spawn(daily_report_loop(bot))
+    logging.info("✅ Запущен таймер ежедневного отчёта по SteamID (14:30 МСК)")
+
+    spawn(steam_reminder_loop(bot))
+    logging.info("✅ Запущен цикл персональных напоминаний по SteamID (раз в 3 часа)")
+
+    spawn(whitelist_refresh_loop())
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    logging.info("🛷 Бот запущен, начинаю polling...")
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logging.info("👋 Бот остановлен")
+    asyncio.run(main())
