@@ -113,11 +113,6 @@ async def init_pool():
                 logo_emoji TEXT
             );
 
-            CREATE TABLE IF NOT EXISTS captain_chats (
-                league TEXT PRIMARY KEY,
-                chat_id BIGINT UNIQUE NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS channels (
                 id SERIAL PRIMARY KEY,
                 channel_id BIGINT UNIQUE NOT NULL,
@@ -173,6 +168,13 @@ async def init_pool():
                 UNIQUE(tg_id, chat_id)
             );
 
+            CREATE TABLE IF NOT EXISTS team_captains (
+                chat_id BIGINT NOT NULL,
+                tg_id BIGINT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (chat_id, tg_id)
+            );
+
             CREATE TABLE IF NOT EXISTS player_history (
                 id SERIAL PRIMARY KEY,
                 tg_id BIGINT NOT NULL,
@@ -226,6 +228,11 @@ async def init_pool():
             CREATE INDEX IF NOT EXISTS idx_player_chats_chat ON player_chats(chat_id);
             """
         )
+
+        await conn.execute("DROP TABLE IF EXISTS captain_chats")
+        await conn.execute("UPDATE chats SET league = 'RPL' WHERE league <> 'RPL'")
+        await conn.execute("UPDATE player_history SET league = 'RPL' WHERE league <> 'RPL'")
+        await conn.execute("UPDATE bans SET league = 'RPL' WHERE league = 'FPHL'")
 
         alter_commands = [
             "ALTER TABLE chats ADD COLUMN IF NOT EXISTS league TEXT NOT NULL DEFAULT 'RPL'",
@@ -351,38 +358,6 @@ async def update_chat_emoji(chat_id: int, emoji_id: str, emoji_char: str):
             "UPDATE chats SET logo_emoji_id = $1, logo_emoji = $2 WHERE chat_id = $3",
             emoji_id, emoji_char, chat_id,
         )
-
-
-async def set_captain_chat(league: str, chat_id: int):
-    async with _pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO captain_chats (league, chat_id) VALUES ($1, $2)
-            ON CONFLICT (league) DO UPDATE SET chat_id = EXCLUDED.chat_id
-            """,
-            league, chat_id,
-        )
-
-
-async def get_captain_chat(league: str):
-    async with _pool.acquire() as conn:
-        return await conn.fetchrow("SELECT * FROM captain_chats WHERE league = $1", league)
-
-
-async def get_all_captain_chats():
-    async with _pool.acquire() as conn:
-        return await conn.fetch("SELECT * FROM captain_chats")
-
-
-async def is_player_captain(bot: Bot, tg_id: int, league: str) -> bool:
-    cap_row = await get_captain_chat(league)
-    if not cap_row:
-        return False
-    try:
-        member = await bot.get_chat_member(cap_row["chat_id"], tg_id)
-        return in_chat(member)
-    except Exception:
-        return False
 
 
 async def add_channel(channel_id: int, title: str):
@@ -654,6 +629,62 @@ async def get_team_roster(chat_id: int):
         )
 
 
+async def set_team_captain(chat_id: int, tg_id: int):
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO team_captains (chat_id, tg_id)
+            VALUES ($1, $2)
+            ON CONFLICT (chat_id, tg_id) DO NOTHING
+            """,
+            chat_id, tg_id,
+        )
+
+
+async def remove_team_captain(chat_id: int, tg_id: int):
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM team_captains WHERE chat_id = $1 AND tg_id = $2",
+            chat_id, tg_id,
+        )
+
+
+async def is_team_captain(chat_id: int, tg_id: int) -> bool:
+    async with _pool.acquire() as conn:
+        return bool(await conn.fetchval(
+            "SELECT 1 FROM team_captains WHERE chat_id = $1 AND tg_id = $2",
+            chat_id, tg_id,
+        ))
+
+
+async def get_player_teams(tg_id: int):
+    async with _pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT c.chat_id, c.name, c.logo_emoji
+            FROM player_chats pc
+            JOIN chats c ON c.chat_id = pc.chat_id
+            WHERE pc.tg_id = $1
+            ORDER BY c.name
+            """,
+            tg_id,
+        )
+
+
+async def get_team_upcoming_matches(chat_id: int):
+    async with _pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT * FROM matches
+            WHERE (team_home_chat_id = $1 OR team_away_chat_id = $1)
+              AND match_time > NOW() - INTERVAL '2 hours'
+            ORDER BY match_time
+            LIMIT 10
+            """,
+            chat_id,
+        )
+
+
 async def get_player_history(tg_id: int):
     async with _pool.acquire() as conn:
         return await conn.fetch(
@@ -857,7 +888,7 @@ async def build_profile_text(player) -> str:
     username = f"@{esc(player['username'])}" if player["username"] else "—"
 
     return (
-        "🏒 <b>Профиль игрока RPL / FPHL</b>\n"
+        "🏒 <b>Профиль игрока RPL</b>\n"
         "❄️━━━━━━━━━━━━━━❄️\n\n"
         f"🎿 <b>Никнейм и Номер:</b> {nickname}\n"
         f"🛷 <b>SteamID:</b> {steam_id}\n"
@@ -882,9 +913,6 @@ class AddChat(StatesGroup):
     waiting_name = State()
 
 
-class AddCaptainsChat(StatesGroup):
-    waiting_league = State()
-    waiting_id = State()
 
 
 class AddServer(StatesGroup):
@@ -956,7 +984,6 @@ def admin_main_menu() -> InlineKeyboardMarkup:
     kb.button(text="🔒 Закрыть набор капитанов", callback_data="adm:close_captains")
     kb.button(text="🎁 Заявки капитанов", callback_data="adm:cap_apps:0")
     kb.button(text="❄️ Добавить команду", callback_data="adm:add_chat")
-    kb.button(text="👑 Чаты капитанов", callback_data="adm:captains_menu")
     kb.button(text="📋 Список команд", callback_data="adm:list_chats")
     kb.button(text="⛄️ Все игроки", callback_data="adm:all_players:0")
     kb.button(text="✏️ Ред. команду", callback_data="adm:edit_chat")
@@ -979,7 +1006,6 @@ def admin_main_menu() -> InlineKeyboardMarkup:
 def league_choice_kb(prefix: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="❄️ RPL", callback_data=f"{prefix}:RPL")
-    kb.button(text="🏒 FPHL", callback_data=f"{prefix}:FPHL")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -988,8 +1014,7 @@ def league_choice_kb(prefix: str) -> InlineKeyboardMarkup:
 def ban_league_choice_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="❄️ Только RPL", callback_data="banleague:RPL")
-    kb.button(text="🏒 Только FPHL", callback_data="banleague:FPHL")
-    kb.button(text="🚫 В обеих лигах (ALL)", callback_data="banleague:ALL")
+    kb.button(text="🚫 Все игроки (ALL)", callback_data="banleague:ALL")
     kb.button(text="⬅️ В меню", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
@@ -1129,6 +1154,8 @@ def profile_menu_kb(player=None, active_recruitment=None) -> InlineKeyboardMarku
     if active_recruitment:
         season_text = active_recruitment['season']
         kb.button(text=f"🖋 Подать заявку на капитана RPL {season_text} сезон", callback_data="cap_apply:start")
+    if player and player["team_chat_id"]:
+        kb.button(text="🏒 Моя команда", callback_data="profile:my_team")
     if not (player and player["steam_id"]):
         kb.button(text="🔗 Привязать SteamID", callback_data="profile:steamid")
     kb.button(text="✏️ Указать Ник и Номер", callback_data="profile:nickname")
@@ -1204,7 +1231,7 @@ for _router in (auth_router, panel_router, dm_router):
 async def cmd_start_chat(message: Message):
     text = (
         "☃️ <b>Привет!</b>\n\n"
-        "Данный бот предназначен для автоматизации раскаток, ведения составов и уведомлений RPL / FPHL.\n\n"
+        "Данный бот предназначен для автоматизации матчей, ведения составов и уведомлений RPL.\n\n"
         f"🎁 Играйте в наш коллекционный бот карточек игроков Puck — {PUCK_BOT_USERNAME}"
     )
     await message.answer(text)
@@ -1252,7 +1279,6 @@ async def on_channel_post(message: Message, bot: Bot):
 async def cmd_lineup(message: Message):
     kb = InlineKeyboardBuilder()
     kb.button(text="❄️ RPL", callback_data="lineup_league:RPL")
-    kb.button(text="🏒 FPHL", callback_data="lineup_league:FPHL")
     kb.adjust(2)
     await message.answer("🏒 <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
 
@@ -1278,7 +1304,6 @@ async def cb_lineup_league(call: CallbackQuery):
 async def cb_lineup_back(call: CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="❄️ RPL", callback_data="lineup_league:RPL")
-    kb.button(text="🏒 FPHL", callback_data="lineup_league:FPHL")
     kb.adjust(2)
     await call.message.edit_text("🏒 <b>Выберите лигу для просмотра составов:</b>", reply_markup=kb.as_markup())
     await call.answer()
@@ -1287,7 +1312,7 @@ async def cb_lineup_back(call: CallbackQuery):
 @auth_router.message(Command("adminkarpl"))
 async def cmd_admin(message: Message, state: FSMContext):
     if is_authed(message.from_user.id):
-        await message.answer("🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
+        await message.answer("🎅 <b>Админ-панель RPL</b>", reply_markup=admin_main_menu())
         return
     await state.set_state(AdminAuth.waiting_login)
     await message.answer("🎅 Введите <b>логин</b>:")
@@ -1315,7 +1340,7 @@ async def process_password(message: Message, state: FSMContext):
         return
     AUTHED_ADMINS.add(message.from_user.id)
     await state.clear()
-    await message.answer("✅ Доступ разрешён!\n\n🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
+    await message.answer("✅ Доступ разрешён!\n\n🎅 <b>Админ-панель RPL</b>", reply_markup=admin_main_menu())
 
 
 @panel_router.callback_query.middleware()
@@ -1336,7 +1361,7 @@ async def check_authed_msg(handler, event: Message, data):
 @panel_router.callback_query(F.data == "adm:menu")
 async def cb_menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await call.message.edit_text("🎅 <b>Админ-панель RPL / FPHL</b>", reply_markup=admin_main_menu())
+    await call.message.edit_text("🎅 <b>Админ-панель RPL</b>", reply_markup=admin_main_menu())
     await call.answer()
 
 
@@ -1595,13 +1620,6 @@ async def broadcast_steam_reset(bot: Bot):
         except Exception:
             pass
 
-    cap_chats = await get_all_captain_chats()
-    for cc in cap_chats:
-        try:
-            await bot.send_message(cc["chat_id"], reset_text)
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
 
     all_player_ids = await get_all_known_player_ids()
     for tg_id in all_player_ids:
@@ -1612,51 +1630,6 @@ async def broadcast_steam_reset(bot: Bot):
             await asyncio.sleep(0.05)
         except Exception:
             pass
-
-
-@panel_router.callback_query(F.data == "adm:captains_menu")
-async def cb_captains_menu(call: CallbackQuery):
-    caps = await get_all_captain_chats()
-    lines = []
-    for c in caps:
-        lines.append(f"👑 <b>Капитанская {c['league']}:</b> <code>{c['chat_id']}</code>")
-    text = "👑 <b>Настройка капитанских чатов</b>\n\n" + ("\n".join(lines) if lines else "<i>Чаты еще не настроены</i>")
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text="❄️ Задать капитанскую RPL", callback_data="adm:set_cap:RPL")
-    kb.button(text="❄️ Задать капитанскую FPHL", callback_data="adm:set_cap:FPHL")
-    kb.button(text="⬅️ В меню", callback_data="adm:menu")
-    kb.adjust(1)
-
-    await call.message.edit_text(text, reply_markup=kb.as_markup())
-    await call.answer()
-
-
-@panel_router.callback_query(F.data.startswith("adm:set_cap:"))
-async def cb_set_captain_prompt(call: CallbackQuery, state: FSMContext):
-    league = call.data.split(":")[2]
-    await state.update_data(cap_league=league)
-    await state.set_state(AddCaptainsChat.waiting_id)
-    await call.message.edit_text(
-        f"👑 <b>Привязка капитанского чата {league}</b>\n\nПришлите ID чата Капитанской (например: -1001234567890):",
-        reply_markup=back_to_menu_kb(),
-    )
-    await call.answer()
-
-
-@panel_router.message(AddCaptainsChat.waiting_id)
-async def process_captain_chat_id(message: Message, state: FSMContext):
-    try:
-        chat_id = int(message.text.strip())
-    except ValueError:
-        await message.answer("❌ ID должен быть числом. Попробуйте ещё раз:")
-        return
-
-    data = await state.get_data()
-    league = data.get("cap_league", "RPL")
-    await set_captain_chat(league, chat_id)
-    await state.clear()
-    await message.answer(f"✅ Капитанский чат для лиги <b>{league}</b> установлен (<code>{chat_id}</code>)!", reply_markup=admin_main_menu())
 
 
 @panel_router.callback_query(F.data == "adm:exceptions_menu")
@@ -2683,6 +2656,61 @@ async def cb_cap_apply_delete_execute(call: CallbackQuery):
     await cb_profile_menu(call)
 
 
+async def build_my_team_text(tg_id: int) -> str:
+    player = await get_player(tg_id)
+    if not player or not player["team_chat_id"]:
+        return "🐧 <b>Вы пока не состоите в основной команде.</b>"
+    chat = await get_chat(player["team_chat_id"])
+    if not chat:
+        return "⚠️ Не удалось найти вашу команду в базе."
+
+    logo = f"{chat['logo_emoji']} " if chat["logo_emoji"] else ""
+    matches = await get_team_upcoming_matches(chat["chat_id"])
+    lines = [f"{logo}<b>{esc(chat['name'])}</b>", "❄️━━━━━━━━━━━━━━❄️", "", "🗓 <b>Ближайшие матчи:</b>"]
+    if not matches:
+        lines.append("<i>Предстоящих матчей пока нет.</i>")
+    else:
+        for match in matches:
+            local_time = match["match_time"].astimezone(MSK)
+            if match["team_home_chat_id"] == chat["chat_id"]:
+                opponent, side = match["team_away_name"], "🏠 Хозяева"
+            else:
+                opponent, side = match["team_home_name"], "✈️ Гости"
+            lines.append(
+                f"\n🆚 <b>{esc(chat['name'])} — {esc(opponent)}</b>\n"
+                f"📅 {local_time.strftime('%d.%m.%Y')}\n"
+                f"🕒 {local_time.strftime('%H:%M')} МСК ({side})"
+            )
+    return "\n".join(lines)
+
+
+@dm_router.callback_query(F.data == "profile:my_team")
+async def cb_my_team(call: CallbackQuery):
+    text = await build_my_team_text(call.from_user.id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ В профиль", callback_data="profile:menu")
+    await call.message.edit_text(text, reply_markup=kb.as_markup())
+    await call.answer()
+
+
+@start_router.message(Command("teamcheck"))
+async def cmd_teamcheck(message: Message, bot: Bot):
+    await upsert_player_basic(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    await sync_player_chats_and_team(bot, message.from_user.id, notify=False)
+    teams = await get_player_teams(message.from_user.id)
+    if not teams:
+        await message.answer(
+            "🔎 <b>Проверка команд</b>\n\n"
+            "Вы не состоите ни в одном зарегистрированном командном чате."
+        )
+        return
+    rows = []
+    for team in teams:
+        logo = f"{team['logo_emoji']} " if team["logo_emoji"] else ""
+        rows.append(f"• {logo}<b>{esc(team['name'])}</b> (ID: <code>{team['chat_id']}</code>)")
+    await message.answer("🔎 <b>Командные чаты, в которых вы состоите:</b>\n\n" + "\n".join(rows))
+
+
 @dm_router.message(Command("myhistory"))
 async def cmd_myhistory(message: Message):
     tg_id = message.from_user.id
@@ -2838,7 +2866,7 @@ async def build_roster_text(bot: Bot, chat) -> str:
             steam = esc(p["steam_id"]) if p["steam_id"] else "❌ Не привязан"
             user_tag = f"@{esc(p['username'])}" if p["username"] else "—"
 
-            is_cap = await is_player_captain(bot, p["tg_id"], league)
+            is_cap = await is_team_captain(chat["chat_id"], p["tg_id"])
             cap_tag = " 👑 <b>(Капитан)</b>" if is_cap else ""
 
             lines.append(f"• <b>{name}</b>{cap_tag} | Telegram: {user_tag} (SteamID: <code>{steam}</code>)")
@@ -2971,6 +2999,58 @@ async def cmd_checkplayers(message: Message, bot: Bot):
     await status_msg.edit_text("✅ <b>Проверка составов всех команд успешно завершена!</b>")
 
 
+@team_chat_router.message(Command("captain"))
+async def cmd_captain(message: Message, bot: Bot):
+    chat = await get_chat(message.chat.id)
+    if not chat:
+        return
+    if not await is_chat_admin(bot, message.chat.id, message.from_user.id):
+        await send_and_autodelete(bot, message.chat.id,
+            "⛔️ Назначать капитанов могут только администраторы командного чата.")
+        return
+
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) != 3 or parts[1] not in {"+", "-"}:
+        await message.answer(
+            "Формат команды:\n<code>/captain + @username</code> — назначить\n"
+            "<code>/captain - 123456789</code> — снять"
+        )
+        return
+
+    action, target = parts[1], parts[2].strip()
+    player = None
+    if target.startswith("@"):
+        player = await get_player_by_username(target[1:])
+        if not player:
+            await message.answer("❌ Username не найден в базе. Игроку нужно написать боту /start.")
+            return
+        target_id = player["tg_id"]
+    else:
+        try:
+            target_id = int(target)
+        except ValueError:
+            await message.answer("❌ Укажите @username или числовой Telegram ID.")
+            return
+
+    if action == "+":
+        try:
+            member = await bot.get_chat_member(message.chat.id, target_id)
+        except Exception:
+            await message.answer("❌ Не удалось найти пользователя в этом чате.")
+            return
+        if not in_chat(member):
+            await message.answer("❌ Капитаном можно назначить только участника этого чата.")
+            return
+        await upsert_player_basic(target_id, member.user.username, member.user.full_name)
+        await set_team_captain(message.chat.id, target_id)
+        display = f"@{esc(member.user.username)}" if member.user.username else f"<code>{target_id}</code>"
+        await message.answer(f"👑 {display} назначен капитаном команды <b>{esc(chat['name'])}</b>.")
+    else:
+        await remove_team_captain(message.chat.id, target_id)
+        display = f"@{esc(player['username'])}" if player and player["username"] else f"<code>{target_id}</code>"
+        await message.answer(f"✅ Полномочия капитана сняты с {display}.")
+
+
 @team_chat_router.message()
 async def team_chat_gate(message: Message, bot: Bot):
     chat = await get_chat(message.chat.id)
@@ -3076,7 +3156,7 @@ async def recompute_player_team(bot: Bot, tg_id: int, notify: bool = False):
         try:
             await bot.send_message(
                 tg_id,
-                "⚠️ Вы состоите сразу в нескольких командных чатах RPL/FPHL.\n"
+                "⚠️ Вы состоите сразу в нескольких командных чатах RPL.\n"
                 "Выберите вашу основную команду:",
                 reply_markup=kb.as_markup(),
             )
@@ -3219,7 +3299,7 @@ async def steam_reminder_loop(bot: Bot):
                 text = (
                     f"⚠️ <b>Напоминание о привязке SteamID!</b>\n\n"
                     f"Вы состоите в команде <b>{esc(team_name)}</b>, но до сих пор не привязали ваш <b>SteamID</b>.\n"
-                    "Пожалуйста, нажмите кнопку ниже и укажите свой SteamID, чтобы играть в лигах без ограничений!"
+                    "Пожалуйста, нажмите кнопку ниже и укажите свой SteamID, чтобы участвовать в матчах без ограничений!"
                 )
                 try:
                     await bot.send_message(tg_id, text, reply_markup=kb.as_markup())
