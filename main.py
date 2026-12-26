@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from html import escape
 from zoneinfo import ZoneInfo
@@ -360,6 +361,11 @@ class AddMatch(StatesGroup):
     server = State()
 
 
+class AddSchedule(StatesGroup):
+    file = State()
+    server = State()
+
+
 class AddChannel(StatesGroup):
     channel_id = State()
     title = State()
@@ -381,6 +387,7 @@ MENU_TITLE = "🎅 <b>Админ-панель RPL</b>"
 def main_menu() -> InlineKeyboardMarkup:
     return build_kb([
         ("🆚 Добавить матч", "adm:add_match"),
+        ("📄 Расписание из txt", "adm:upload"),
         ("🗓 Расписание", "adm:matches"),
         ("❄️ Добавить команду", "adm:add_team"),
         ("✏️ Команды", "adm:teams"),
@@ -432,7 +439,9 @@ AUTHED_ADMINS: set[int] = set()
 
 
 async def require_text(handler, event: Message, data):
-    if data.get("raw_state") and not event.text:
+    state_name = data.get("raw_state")
+    # в состоянии загрузки расписания ждём файл, а не текст
+    if state_name and state_name != AddSchedule.file.state and not event.text:
         await event.answer("❄️ Пришлите ответ обычным текстом (или /cancel).")
         return
     return await handler(event, data)
@@ -810,7 +819,7 @@ async def show_matches(call: CallbackQuery):
             f"{m['match_time'].astimezone(MSK):%d.%m %H:%M} {m['team_home_name']} 🆚 {m['team_away_name']}",
             f"match:{m['id']}",
         )
-        for m in matches
+        for m in matches[:50]
     ]
     await call.message.edit_text("🗓 <b>Расписание</b> (МСК):", reply_markup=build_kb(buttons + [BACK]))
 
@@ -849,6 +858,166 @@ async def cb_delete_match(call: CallbackQuery):
     await delete_match(int(call.data.split(":")[1]))
     await call.answer("🗑 Матч удалён")
     await show_matches(call)
+
+
+# =========================================================
+#                   РАСПИСАНИЕ ИЗ TXT
+# =========================================================
+
+LINE_PATTERN = re.compile(r"^(.*?)\s+(\d{1,2}\.\d{1,2}\.\d{4})\s+(\d{1,2}:\d{2})$")
+SEPARATORS = {"-", "—", "–", "vs", "🆚"}
+MAX_FILE_SIZE = 100_000
+
+
+def normalize(name: str) -> str:
+    """Регистр, ё/е, кавычки, тире и лишние пробелы не важны."""
+    words = name.casefold().replace("ё", "е").translate(str.maketrans("", "", '«»"')).split()
+    return " ".join(w for w in words if w not in SEPARATORS)
+
+
+def parse_schedule(text: str, teams) -> tuple[list[dict], list[str]]:
+    by_name = {normalize(t["name"]): t for t in teams}
+    matches, errors, seen = [], [], set()
+
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = " ".join(raw.split())
+        if not line:
+            continue
+
+        def fail(reason: str):
+            errors.append(f"Строка {number}: {reason} — {esc(line[:80])}")
+
+        found = LINE_PATTERN.match(line)
+        if not found:
+            fail("неверный формат")
+            continue
+        names, date_part, time_part = found.groups()
+        try:
+            match_time = datetime.strptime(
+                f"{date_part} {time_part}", "%d.%m.%Y %H:%M"
+            ).replace(tzinfo=MSK)
+        except ValueError:
+            fail("такой даты не существует")
+            continue
+        if match_time <= datetime.now(MSK):
+            fail("время уже прошло")
+            continue
+
+        # названия могут состоять из нескольких слов, поэтому пробуем все деления
+        words = normalize(names).split()
+        pairs = [
+            (by_name.get(" ".join(words[:i])), by_name.get(" ".join(words[i:])))
+            for i in range(1, len(words))
+        ]
+        pair = next(((h, a) for h, a in pairs if h and a), None)
+        if not pair:
+            fail("команды не найдены")
+            continue
+        home, away = pair
+        if home["chat_id"] == away["chat_id"]:
+            fail("команда играет сама с собой")
+            continue
+
+        key = (home["chat_id"], away["chat_id"], match_time)
+        if key in seen:
+            fail("повтор в файле")
+            continue
+        seen.add(key)
+        matches.append({
+            "home_id": home["chat_id"], "home_name": home["name"],
+            "away_id": away["chat_id"], "away_name": away["name"],
+            "time": match_time.isoformat(),
+        })
+
+    return matches, errors
+
+
+def short_list(lines: list[str], limit: int = 15) -> str:
+    rest = len(lines) - limit
+    return "\n".join(lines[:limit]) + (f"\n…и ещё {rest}" if rest > 0 else "")
+
+
+@panel_router.callback_query(F.data == "adm:upload")
+async def cb_upload(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not await get_servers():
+        await call.message.edit_text("❌ Сначала добавьте сервер.", reply_markup=back_kb())
+        await call.answer()
+        return
+    await state.set_state(AddSchedule.file)
+    await call.message.edit_text(
+        "📄 Пришлите <b>txt-файл</b>, один матч на строку (время по МСК):\n\n"
+        "<code>Трактор Автомобилист 10.01.2027 20:00\n"
+        "Адмирал Трактор 12.01.2027 21:30</code>\n\n"
+        "Первая команда — хозяева (ред). Названия — как в списке команд.",
+        reply_markup=back_kb(),
+    )
+    await call.answer()
+
+
+@panel_router.message(AddSchedule.file)
+async def process_schedule_file(message: Message, state: FSMContext, bot: Bot):
+    document = message.document
+    if not document or not (document.file_name or "").lower().endswith(".txt"):
+        await message.answer("❌ Нужен файл .txt. Пришлите его или /cancel.")
+        return
+    if document.file_size > MAX_FILE_SIZE:
+        await message.answer("❌ Файл слишком большой (максимум 100 КБ).")
+        return
+
+    data = (await bot.download(document)).read()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1251", errors="replace")  # Блокнот Windows (ANSI)
+
+    matches, errors = parse_schedule(text, await get_teams())
+    report = f"⚠️ <b>Ошибки ({len(errors)}):</b>\n{short_list(errors)}\n\n" if errors else ""
+    if not matches:
+        await message.answer(report + "❌ Нет ни одного подходящего матча. Пришлите исправленный файл.")
+        return
+
+    preview = [
+        f"{datetime.fromisoformat(m['time']):%d.%m %H:%M} {esc(m['home_name'])} — {esc(m['away_name'])}"
+        for m in matches
+    ]
+    await state.update_data(matches=matches)
+    await state.set_state(AddSchedule.server)
+    buttons = [(f"🧊 {s['name']} ({s['ip']}:{s['port']})", f"bulk_srv:{s['id']}") for s in await get_servers()]
+    await message.answer(report + f"✅ <b>Распознано матчей: {len(matches)}</b>\n{short_list(preview)}")
+    await message.answer(
+        "Выберите <b>сервер</b> — матчи добавятся сразу:",
+        reply_markup=build_kb(buttons + [("❌ Отмена", "adm:menu")]),
+    )
+
+
+@panel_router.callback_query(AddSchedule.server, F.data.startswith("bulk_srv:"))
+async def cb_bulk_server(call: CallbackQuery, state: FSMContext):
+    server = await get_server(int(call.data.split(":")[1]))
+    if not server:
+        await call.answer("Сервер не найден.", show_alert=True)
+        return
+    matches = (await state.get_data()).get("matches", [])
+    await state.clear()  # защита от повторного нажатия
+    await call.answer()
+
+    existing = {
+        (m["team_home_chat_id"], m["team_away_chat_id"], m["match_time"])
+        for m in await get_upcoming_matches()
+    }
+    added = skipped = 0
+    for m in matches:
+        match_time = datetime.fromisoformat(m["time"])
+        if (m["home_id"], m["away_id"], match_time) in existing:
+            skipped += 1
+            continue
+        await add_match(m["home_id"], m["home_name"], m["away_id"], m["away_name"], match_time, server)
+        added += 1
+
+    text = f"✅ Добавлено матчей: <b>{added}</b>"
+    if skipped:
+        text += f"\nУже были в расписании: {skipped}"
+    await call.message.edit_text(text, reply_markup=main_menu())
 
 
 # =========================================================
